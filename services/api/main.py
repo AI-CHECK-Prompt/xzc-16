@@ -4,13 +4,17 @@ API 服务: FastAPI, 多租户上下文
 - GET  /api/tenants
 - GET  /api/lots
 - GET  /api/wafers
-- GET  /api/wafers/{wafer_id}/map.png    渲染彩色像素图
-- GET  /api/wafers/{wafer_id}/clusters   聚类结果
+- GET  /api/wafers/{wafer_id}/map.png    渲染彩色像素图 (主图)
+- GET  /api/wafers/{wafer_id}/clusters   聚类结果 (主图)
 - GET  /api/wafers/{wafer_id}/top-matches
 - POST /api/clusters/{id}/correct        人工修正回流
+- GET  /api/wafers/{wafer_id}/wafer-maps 列出该 wafer 全部 wafer_map (含 superseded)
 - GET  /api/trace/{wafer_id}             全链路追溯
 - GET  /api/healthz
 - GET  /api/stats
+
+2026-07-20 修复: 同 wafer 多扫描只取主图聚类/匹配/像素图, 旧图标 superseded,
+defects 去重合并到新主图; 接口透出多图元数据 (scan_seq / merged_from_count / total_wafer_maps)
 """
 import io
 import os
@@ -30,6 +34,7 @@ from wafer_common.logging import get_logger
 from wafer_common.minio_client import ensure_bucket, get_bytes
 from wafer_common.tenant import TenantContext
 from wafer_common.wafer_map import WaferMap
+from wafer_common.migrate import apply_pending
 
 log = get_logger("api.main")
 
@@ -137,16 +142,34 @@ PATTERN_TO_COLOR = {
 
 @app.get("/api/wafers/{wafer_id}/map.png")
 def get_wafer_map_png(wafer_id: str):
+    """
+    渲染彩色像素图 (取主图 is_primary=TRUE).
+    2026-07-20: 修复前 ORDER BY created_at DESC LIMIT 1 会随到最新扫描,
+    若工程师正好在追溯旧图时刻有补扫到达, 像素图会突变. 现在锁定主图 + 透出头信息.
+    """
     with session_scope() as s:
+        # 校验 wafer 归属
+        owner = s.execute(
+            "SELECT 1 FROM wafers WHERE id=:w AND tenant_id=:t",
+            {"w": wafer_id, "t": TenantContext.get()},
+        ).first()
+        if not owner:
+            raise HTTPException(404, "wafer not found in tenant")
         meta = s.execute(
-            """SELECT wm.id, wm.minio_path, wm.width, wm.height, wm.source
-               FROM wafer_maps wm JOIN wafers w ON wm.wafer_id=w.id
-               WHERE w.id=:w ORDER BY wm.created_at DESC LIMIT 1""",
+            """SELECT wm.id, wm.minio_path, wm.width, wm.height, wm.source,
+                      wm.scan_seq, wm.merged_from_count, wm.merged_defect_count
+               FROM wafer_maps wm
+               WHERE wm.wafer_id=:w AND wm.is_primary=TRUE
+               ORDER BY wm.scan_seq DESC LIMIT 1""",
             {"w": wafer_id},
         ).first()
         if not meta:
-            raise HTTPException(404, "no wafer map")
-        map_id, key, w, h, src = meta
+            raise HTTPException(404, "no primary wafer map")
+        map_id, key, w, h, src, scan_seq, merged_from, merged_defect = meta
+        n_maps = s.execute(
+            "SELECT COUNT(*) FROM wafer_maps WHERE wafer_id=:w",
+            {"w": wafer_id},
+        ).first()[0]
         # 取聚类(用于着色)
         cls = s.execute(
             """SELECT cluster_idx, pattern, bbox_x, bbox_y, bbox_w, bbox_h
@@ -176,46 +199,119 @@ def get_wafer_map_png(wafer_id: str):
         d.rectangle([(bx, by), (bx + bw, by + bh)], outline=color, width=1)
     buf = io.BytesIO()
     img.save(buf, format="PNG")
-    return Response(content=buf.getvalue(), media_type="image/png")
+    # 响应头透出多图元数据, 让前端/工程师能感知到本图是合并产物
+    headers = {
+        "X-Wafer-Map-Id": str(map_id),
+        "X-Wafer-Map-Scan-Seq": str(scan_seq),
+        "X-Wafer-Map-Total": str(n_maps),
+        "X-Wafer-Map-Merged-From": str(merged_from),
+        "X-Wafer-Map-Merged-Defects": str(merged_defect),
+        "X-Wafer-Map-Source": src or "",
+    }
+    if merged_from > 0:
+        headers["X-Wafer-Map-Aggregate"] = "true"
+    return Response(content=buf.getvalue(), media_type="image/png", headers=headers)
 
 
 # ---------- 聚类 + 相似度 ----------
 @app.get("/api/wafers/{wafer_id}/clusters")
 def get_clusters(wafer_id: str):
+    """
+    聚类结果 (取主图 is_primary=TRUE).
+    2026-07-20: 修复前只取 created_at DESC 第一张, 旧图被静默丢弃. 现在:
+    - 锁定主图, 不再随新扫描漂移
+    - 返回结构带元数据 (wafer_map_id / scan_seq / total_wafer_maps / merged_from_count /
+      is_superseded_aggregate), 工程师/前端能明确知道本结果是合并后的
+    """
     with session_scope() as s:
+        owner = s.execute(
+            "SELECT 1 FROM wafers WHERE id=:w AND tenant_id=:t",
+            {"w": wafer_id, "t": TenantContext.get()},
+        ).first()
+        if not owner:
+            raise HTTPException(404, "wafer not found in tenant")
         meta = s.execute(
-            """SELECT id FROM wafer_maps WHERE wafer_id=:w
-               ORDER BY created_at DESC LIMIT 1""",
+            """SELECT wm.id, wm.scan_seq
+               FROM wafer_maps wm
+               WHERE wm.wafer_id=:w AND wm.is_primary=TRUE
+               ORDER BY wm.scan_seq DESC LIMIT 1""",
             {"w": wafer_id},
         ).first()
+        n_maps = s.execute(
+            "SELECT COUNT(*) FROM wafer_maps WHERE wafer_id=:w",
+            {"w": wafer_id},
+        ).first()[0]
         if not meta:
-            return []
-        map_id = meta[0]
+            return {
+                "wafer_map_id": None, "scan_seq": 0,
+                "total_wafer_maps": n_maps,
+                "merged_from_count": 0, "is_superseded_aggregate": False,
+                "clusters": [],
+            }
+        map_id, scan_seq = meta
+        # 取主图的 merged_from_count
+        mfc = s.execute(
+            "SELECT merged_from_count FROM wafer_maps WHERE id=:m",
+            {"m": str(map_id)},
+        ).first()[0]
         rows = s.execute(
             """SELECT id, cluster_idx, pattern, score, defect_count,
                       bbox_x, bbox_y, bbox_w, bbox_h, corrected
                FROM defect_clusters WHERE wafer_map_id=:m ORDER BY cluster_idx""",
             {"m": str(map_id)},
         ).all()
-    return [{
+    clusters = [{
         "id": str(r[0]), "cluster_idx": r[1], "pattern": r[2],
         "score": float(r[3]), "defect_count": r[4],
         "bbox": {"x": r[5], "y": r[6], "w": r[7], "h": r[8]},
         "corrected": r[9],
     } for r in rows]
+    return {
+        "wafer_map_id": str(map_id),
+        "scan_seq": scan_seq,
+        "total_wafer_maps": n_maps,
+        "merged_from_count": mfc,
+        "is_superseded_aggregate": mfc > 0,
+        "clusters": clusters,
+    }
 
 
 @app.get("/api/wafers/{wafer_id}/top-matches")
 def top_matches(wafer_id: str):
+    """
+    Top-N 相似度 (取主图 is_primary=TRUE).
+    2026-07-20: 同上, 锁定主图, 透出多图元数据, 防止跨扫描错比.
+    """
     with session_scope() as s:
+        owner = s.execute(
+            "SELECT 1 FROM wafers WHERE id=:w AND tenant_id=:t",
+            {"w": wafer_id, "t": TenantContext.get()},
+        ).first()
+        if not owner:
+            raise HTTPException(404, "wafer not found in tenant")
         meta = s.execute(
-            """SELECT wm.id FROM wafer_maps wm JOIN wafers w ON wm.wafer_id=w.id
-               WHERE w.id=:w AND w.tenant_id=:t
-               ORDER BY wm.created_at DESC LIMIT 1""",
-            {"w": wafer_id, "t": TenantContext.get()}).first()
+            """SELECT wm.id, wm.scan_seq
+               FROM wafer_maps wm
+               WHERE wm.wafer_id=:w AND wm.is_primary=TRUE
+               ORDER BY wm.scan_seq DESC LIMIT 1""",
+            {"w": wafer_id, "t": TenantContext.get()},
+        ).first()
+        n_maps = s.execute(
+            "SELECT COUNT(*) FROM wafer_maps WHERE wafer_id=:w",
+            {"w": wafer_id},
+        ).first()[0]
         if not meta:
-            return []
-        map_id = meta[0]
+            return {
+                "wafer_map_id": None, "scan_seq": 0,
+                "total_wafer_maps": n_maps,
+                "merged_from_count": 0, "is_superseded_aggregate": False,
+                "matches": [],
+            }
+        map_id, scan_seq = meta
+        mfc = s.execute(
+            "SELECT merged_from_count FROM wafer_maps WHERE id=:m",
+            {"m": str(map_id)},
+        ).first()[0]
         rows = s.execute(
             """SELECT cm.rank, cm.similarity, cs.id, cs.pattern, cs.label
                FROM cluster_matches cm
@@ -224,14 +320,20 @@ def top_matches(wafer_id: str):
                WHERE dc.wafer_map_id=:m
                ORDER BY dc.cluster_idx, cm.rank""", {"m": str(map_id)}).all()
     out = []
-    cur = None
     for rank, sim, sid, pat, lbl in rows:
         if not out or out[-1]["rank"] != rank or out[-1]["pattern"] != pat:
             out.append({"cluster_rank": rank, "similarity": float(sim),
                         "sample_id": str(sid), "pattern": pat, "label": lbl})
         else:
             out[-1]["similarity"] = max(out[-1]["similarity"], float(sim))
-    return out
+    return {
+        "wafer_map_id": str(map_id),
+        "scan_seq": scan_seq,
+        "total_wafer_maps": n_maps,
+        "merged_from_count": mfc,
+        "is_superseded_aggregate": mfc > 0,
+        "matches": out,
+    }
 
 
 # ---------- 人工修正回流 ----------
@@ -316,23 +418,36 @@ def trace(wafer_id: str):
         events = [{"ts": r[0].isoformat(), "stage": r[1], "equipment": r[2],
                    "eqpt_name": r[3], "recipe": r[4], "version": r[5],
                    "operator": r[6]} for r in ev_rows]
-        # 4) wafer maps + clusters + top matches
+        # 4) wafer maps (按 scan_seq 升序: 历史 -> 当前) + clusters + top matches
+        # 2026-07-20: 全部列出, 但主图标记 is_primary, 旧图标记 superseded_by
         ms = s.execute(
-            "SELECT id, source, minio_path, width, height, defect_count, created_at FROM wafer_maps WHERE wafer_id=:w ORDER BY created_at",
+            """SELECT id, source, minio_path, width, height, defect_count, created_at,
+                      scan_seq, is_primary, superseded_by, merged_from_count, merged_defect_count, dedupe_note
+               FROM wafer_maps WHERE wafer_id=:w ORDER BY scan_seq ASC, created_at ASC""",
             {"w": str(wafer_id_v)}).all()
         maps = []
-        for (mid, src, path, ww, hh, dc, ct) in ms:
+        primary_id = None
+        for (mid, src, path, ww, hh, dc, ct, seq, is_pri, sup_by, mfc, mdc, note) in ms:
+            if is_pri:
+                primary_id = str(mid)
+            # 只有主图的 cluster 参与业务, 但追溯仍展示全部
             cs = s.execute(
-                "SELECT cluster_idx, pattern, score, defect_count, corrected FROM defect_clusters WHERE wafer_map_id=:m ORDER BY cluster_idx",
+                """SELECT cluster_idx, pattern, score, defect_count, corrected
+                   FROM defect_clusters WHERE wafer_map_id=:m ORDER BY cluster_idx""",
                 {"m": str(mid)}).all()
             top = s.execute(
                 """SELECT cm.rank, cm.similarity, cs.label
                    FROM cluster_matches cm JOIN cluster_samples cs ON cs.id=cm.sample_id
                    JOIN defect_clusters dc ON dc.id=cm.cluster_id
-                   WHERE dc.wafer_map_id=:m ORDER BY dc.cluster_idx, cm.rank""", {"m": str(mid)}).all()
+                   WHERE dc.wafer_map_id=:m ORDER BY dc.cluster_idx, cm.rank""",
+                {"m": str(mid)}).all()
             maps.append({
                 "id": str(mid), "source": src, "width": ww, "height": hh,
                 "defect_count": dc, "created_at": ct.isoformat(),
+                "scan_seq": seq, "is_primary": bool(is_pri),
+                "superseded_by": str(sup_by) if sup_by else None,
+                "merged_from_count": mfc, "merged_defect_count": mdc,
+                "dedupe_note": note,
                 "clusters": [{"idx": c[0], "pattern": c[1], "score": float(c[2]),
                               "defect_count": c[3], "corrected": c[4]} for c in cs],
                 "top_matches": [{"rank": t[0], "similarity": float(t[1]),
@@ -359,13 +474,63 @@ def trace(wafer_id: str):
                 "status": status},
         "equipment": eqpt, "recipe": recipe,
         "events": events, "wafer_maps": maps, "corrections": corrections,
+        # 2026-07-20: 良率归因关键元数据 — 明确告诉调用方"本 wafer 有几次扫描, 主图是谁"
+        "primary_wafer_map_id": primary_id,
+        "total_wafer_maps": len(maps),
+        "is_superseded_aggregate": len(maps) > 1,
     }
+
+
+# ---------- Wafer 全部 wafer_map 列表 (含 superseded) ----------
+@app.get("/api/wafers/{wafer_id}/wafer-maps")
+def list_wafer_maps(wafer_id: str):
+    """
+    列出一个 wafer 的所有 wafer_map (含 superseded).
+    给前端"多扫描感知"面板 + 对账/归因系统排查同 wafer 多事件用.
+    """
+    with session_scope() as s:
+        owner = s.execute(
+            "SELECT 1 FROM wafers WHERE id=:w AND tenant_id=:t",
+            {"w": wafer_id, "t": TenantContext.get()},
+        ).first()
+        if not owner:
+            raise HTTPException(404, "wafer not found in tenant")
+        rows = s.execute(
+            """SELECT wm.id, wm.source, wm.scan_seq, wm.is_primary, wm.superseded_by,
+                      wm.minio_path, wm.width, wm.height, wm.defect_count,
+                      wm.merged_from_count, wm.merged_defect_count, wm.dedupe_note, wm.created_at,
+                      (SELECT COUNT(*) FROM defect_clusters dc WHERE dc.wafer_map_id = wm.id) AS n_clusters
+               FROM wafer_maps wm
+               WHERE wm.wafer_id=:w
+               ORDER BY wm.scan_seq ASC, wm.created_at ASC""",
+            {"w": wafer_id},
+        ).all()
+    return [{
+        "id": str(r[0]),
+        "source": r[1],
+        "scan_seq": r[2],
+        "is_primary": bool(r[3]),
+        "superseded_by": str(r[4]) if r[4] else None,
+        "minio_path": r[5],
+        "width": r[6], "height": r[7],
+        "defect_count": r[8],
+        "merged_from_count": r[9],
+        "merged_defect_count": r[10],
+        "dedupe_note": r[11],
+        "created_at": r[12].isoformat(),
+        "n_clusters": r[13],
+    } for r in rows]
 
 
 # ---------- 启动 ----------
 @app.on_event("startup")
 def _startup():
     ensure_bucket()
+    # 2026-07-20: 启动时跑幂等迁移, 兼容已有 DB 不重建 volume
+    try:
+        apply_pending()
+    except Exception as e:
+        log.error(f"migration apply failed: {e}")
     log.info("API started")
 
 

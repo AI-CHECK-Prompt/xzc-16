@@ -62,19 +62,17 @@ def process_file(path: str):
                 {"t": str(tenant_id), "l": str(lot_id), "n": wafer_no},
             ).first()[0]
         wafer_id = wid[0]
-        key = f"tenant-{tenant_id}/wafer-{wafer_id}.wmap"
+        # 落 MinIO 用独立 key (含时间戳) ——
+        key = f"tenant-{tenant_id}/wafer-{wafer_id}/s14f1-{int(time.time()*1000)}-{os.getpid()}.wmap"
         put_bytes(key, wm_blob)
-        mid = s.execute(
-            """INSERT INTO wafer_maps(wafer_id, source, minio_path, width, height, defect_count)
-               VALUES (:w, 'S14F1', :p, :wd, :h, :n) RETURNING id""",
-            {"w": str(wafer_id), "p": key, "wd": wm.width, "h": wm.height, "n": len(wm.defects)},
-        ).first()[0]
-        for d in wm.defects:
-            s.execute(
-                "INSERT INTO defects(wafer_map_id, x, y, class_code, size_um) VALUES (:m, :x, :y, :c, :s)",
-                {"m": str(mid), "x": d.x, "y": d.y, "c": d.class_code, "s": d.size_um},
-            )
-        log.info(f"S14F1 ingested {os.path.basename(path)} -> wafer_map={mid} defects={len(wm.defects)}")
+        map_id, meta = supersede_and_merge(
+            s, wafer_id, wm_blob, wm, key, "S14F1",
+        )
+        log.info(
+            f"S14F1 ingested {os.path.basename(path)} -> wafer_map={map_id} "
+            f"scan_seq={meta['scan_seq']} defects={len(wm.defects)} "
+            f"merged_added={meta['merged_added']} total_maps={meta['total_wafer_maps']}"
+        )
     os.remove(path)
 
 

@@ -52,6 +52,16 @@ def main():
         f'API_BASE={api} python {os.path.join(ROOT, "scripts", "selfcheck.py")}',
         shell=True,
     )
+    if r.returncode != 0:
+        print("!!! selfcheck 失败, 跳过回归")
+        sys.exit(r.returncode)
+
+    print("\n=== 5. 跑同 wafer 多扫描去重回归 (2026-07-20 修复) ===")
+    r = subprocess.run(
+        f'API_BASE={api} HSMS_HOST=hsms-ingestor HSMS_PORT=7000 '
+        f'python {os.path.join(ROOT, "scripts", "regression_wafer_dedupe.py")}',
+        shell=True,
+    )
     sys.exit(r.returncode)
 
 

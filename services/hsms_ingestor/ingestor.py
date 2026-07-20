@@ -20,6 +20,7 @@ from wafer_common.db import session_scope
 from wafer_common.logging import get_logger
 from wafer_common.minio_client import ensure_bucket, put_bytes
 from wafer_common.wafer_map import WaferMap
+from wafer_common.wafer_dedupe import supersede_and_merge
 from wafer_common.models import (
     Lot, Wafer, WaferMap as WaferMapRow, Defect, Equipment, Recipe,
 )
@@ -69,22 +70,23 @@ def _get_or_create_wafer(s, tenant_id, lot_id, wafer_no, eqpt_id=None, recipe_id
 
 
 def _store_map(s, tenant_id, wafer_id, blob: bytes, wm: WaferMap, source: str):
-    key = f"tenant-{tenant_id}/wafer-{wafer_id}.wmap"
+    """
+    落 MinIO + 走去重合并:
+    - MinIO key 改为 tenant-{tid}/wafer-{wid}/scan-{seq}.wmap 避免多次扫描互相覆盖
+    - 调 supersede_and_merge 同一 wafer 多扫描只留一张主图, defects 合并
+    """
+    # 先占位取一个 scan_seq (用临时 key 写 MinIO, 然后再写库) ——
+    # 但 minio_path 已经在 wafer_maps 里, 需先确定 seq. 简化: 用时间戳先写, seq 由
+    # 库内 MAX(scan_seq)+1 决定, 再做一次 "重命名" 不现实. 改用 wafer_id 子目录 + 时间戳.
+    key = f"tenant-{tenant_id}/wafer-{wafer_id}/{source.lower()}-{int(time.time()*1000)}-{os.getpid()}.wmap"
     put_bytes(key, blob)
-    map_id = s.execute(
-        """INSERT INTO wafer_maps(wafer_id, source, minio_path, width, height, defect_count)
-           VALUES (:w, :src, :p, :wd, :h, :n) RETURNING id""",
-        {"w": str(wafer_id), "src": source, "p": key, "wd": wm.width, "h": wm.height,
-         "n": len(wm.defects)},
-    ).first()[0]
-    # 批量写缺陷
-    for d in wm.defects:
-        s.execute(
-            """INSERT INTO defects(wafer_map_id, x, y, class_code, size_um)
-               VALUES (:m, :x, :y, :c, :s)""",
-            {"m": str(map_id), "x": d.x, "y": d.y, "c": d.class_code, "s": d.size_um},
-        )
-    log.info(f"stored wafer_map id={map_id} defects={len(wm.defects)} -> {key}")
+    map_id, meta = supersede_and_merge(
+        s, wafer_id, blob, wm, key, source,
+    )
+    log.info(
+        f"stored wafer_map id={map_id} scan_seq={meta['scan_seq']} "
+        f"defects={len(wm.defects)} merged_added={meta['merged_added']} -> {key}"
+    )
     return map_id
 
 

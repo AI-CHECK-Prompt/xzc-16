@@ -62,6 +62,13 @@
   pre { background: #0f172a; padding: 12px; border-radius: 4px; overflow-x: auto;
         font-size: 12px; line-height: 1.5; max-height: 400px; }
   .empty { color: #94a3b8; font-size: 13px; padding: 24px; text-align: center; }
+  .banner { background: #422006; border: 1px solid #f59e0b; color: #fde68a;
+            padding: 10px 14px; border-radius: 6px; font-size: 12px;
+            margin-bottom: 12px; line-height: 1.6; }
+  .banner b { color: #fbbf24; }
+  .scan-list { font-size: 11px; color: #94a3b8; margin-top: 6px; }
+  .scan-list .pri { color: #34d399; font-weight: 600; }
+  .scan-list .sup { color: #f87171; }
 </style>
 </head>
 <body>
@@ -131,9 +138,26 @@
 
       <!-- 晶圆详情 -->
       <div v-if="view==='wafer' && selectedWafer">
+        <div v-if="clusterMeta.is_superseded_aggregate" class="banner">
+          <b>⚠️ 同片晶圆被多次扫描, 已合并去重</b><br/>
+          本 wafer 累计 <b>{{ clusterMeta.total_wafer_maps }}</b> 张 wafer_map,
+          当前聚类/Top-N 取 <b>第 {{ clusterMeta.scan_seq }} 次扫描</b> 作为主图,
+          已合并 <b>{{ clusterMeta.merged_from_count }}</b> 张历史图的 defect 点.
+          <span v-if="traceMaps.length">
+            <span v-for="m in traceMaps" :key="m.id">
+              · <span v-if="m.is_primary" class="pri">主图 #{{ m.scan_seq }}</span>
+              <span v-else class="sup">已替代 #{{ m.scan_seq }}</span>
+            </span>
+          </span>
+        </div>
         <div class="grid2">
           <div class="card">
-            <h2>彩色像素图还原</h2>
+            <h2>彩色像素图还原
+              <span v-if="clusterMeta.total_wafer_maps > 1"
+                    style="font-size:11px; color:#fbbf24; font-weight:400;">
+                (主图 scan#{{ clusterMeta.scan_seq }}/{{ clusterMeta.total_wafer_maps }})
+              </span>
+            </h2>
             <div class="map-wrap">
               <img :src="apiBase+'/api/wafers/'+selectedWafer+'/map.png?ts='+Date.now()"
                    width="300" height="300" alt="wafer map" />
@@ -248,11 +272,23 @@
         </div>
 
         <div class="card">
-          <h2>图谱与聚类 ({{ trace.wafer_maps?.length || 0 }})</h2>
+          <h2>图谱与聚类 ({{ trace.wafer_maps?.length || 0 }})
+            <span v-if="trace.is_superseded_aggregate"
+                  style="font-size:11px; color:#fbbf24; font-weight:400;">
+              (同 wafer 多扫描, 主图 scan#{{ primaryScanSeq }}, 共合并 {{ trace.total_wafer_maps - 1 }} 张历史图)
+            </span>
+          </h2>
           <div v-for="(m,i) in trace.wafer_maps" :key="m.id" style="margin-bottom:12px;
                padding-bottom:12px; border-bottom:1px solid #334155;">
             <div style="font-size:13px; margin-bottom:6px;">
-              <b>Map #{{ i+1 }}</b> · {{ m.source }} · {{ m.width }}x{{ m.height }} · {{ m.defect_count }} 缺陷点 · {{ m.created_at }}
+              <b>Map #{{ i+1 }}</b>
+              <span v-if="m.is_primary" class="pri" style="font-size:11px;">[主图]</span>
+              <span v-else class="sup" style="font-size:11px;">[已替代 → map#{{ supersededIndex(m.superseded_by) + 1 }}]</span>
+              · {{ m.source }} · scan#{{ m.scan_seq }} · {{ m.width }}x{{ m.height }} ·
+              {{ m.defect_count }} 缺陷点 · {{ m.created_at }}
+              <span v-if="m.merged_from_count > 0" style="color:#fbbf24; font-size:11px;">
+                · 合并自 {{ m.merged_from_count }} 张历史图, 有效 defect 共 {{ m.merged_defect_count }} 个
+              </span>
             </div>
             <div style="display:flex; gap:6px; flex-wrap:wrap; margin-bottom:6px;">
               <span v-for="c in m.clusters" :key="c.idx" class="pill" :class="c.pattern.toLowerCase()">
@@ -312,9 +348,23 @@ createApp({
     const clusters = ref([]);
     const topMatches = ref([]);
     const trace = ref({});
+    const traceMaps = ref([]);
+    const clusterMeta = ref({
+      wafer_map_id: null, scan_seq: 0, total_wafer_maps: 0,
+      merged_from_count: 0, is_superseded_aggregate: false,
+    });
     const correctTarget = ref(null);
     const correctForm = ref({ corrected_pattern: "Cluster", corrected_by: "OP0001", note: "" });
     const patterns = ["Ring", "Cluster", "Edge", "Line", "Scratch", "Random"];
+
+    const primaryScanSeq = Vue.computed(() => {
+      const m = trace.value.wafer_maps?.find(x => x.is_primary);
+      return m?.scan_seq ?? 0;
+    });
+    function supersededIndex(supById) {
+      if (!supById) return -1;
+      return trace.value.wafer_maps?.findIndex(m => m.id === supById) ?? -1;
+    }
 
     async function get(path) {
       const r = await fetch(apiBase + path, { headers });
@@ -339,8 +389,22 @@ createApp({
 
     async function loadWaferDetail() {
       if (!selectedWafer.value) return;
-      clusters.value = await get(`/api/wafers/${selectedWafer.value}/clusters`);
-      topMatches.value = await get(`/api/wafers/${selectedWafer.value}/top-matches`);
+      // 2026-07-20 适配: 新返回结构带 wafer_map_id / scan_seq / total_wafer_maps /
+      // merged_from_count / is_superseded_aggregate
+      const [c, t, ml] = await Promise.all([
+        get(`/api/wafers/${selectedWafer.value}/clusters`),
+        get(`/api/wafers/${selectedWafer.value}/top-matches`),
+        get(`/api/wafers/${selectedWafer.value}/wafer-maps`),
+      ]);
+      clusters.value = c.clusters || [];
+      topMatches.value = t.matches || [];
+      clusterMeta.value = {
+        wafer_map_id: c.wafer_map_id, scan_seq: c.scan_seq,
+        total_wafer_maps: c.total_wafer_maps,
+        merged_from_count: c.merged_from_count,
+        is_superseded_aggregate: c.is_superseded_aggregate,
+      };
+      traceMaps.value = ml || [];
     }
     async function loadTrace() {
       if (!selectedWafer.value) return;
@@ -381,7 +445,8 @@ createApp({
 
     return {
       apiBase, tenant, view, stats, lots, wafers, selectedWafer,
-      clusters, topMatches, trace, correctTarget, correctForm, patterns,
+      clusters, topMatches, trace, traceMaps, clusterMeta, correctTarget, correctForm, patterns,
+      primaryScanSeq, supersededIndex,
       loadLots, loadWafers, loadWaferDetail, loadTrace,
       openCorrect, submitCorrect,
     };

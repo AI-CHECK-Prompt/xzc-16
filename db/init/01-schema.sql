@@ -74,8 +74,71 @@ CREATE TABLE IF NOT EXISTS wafer_maps (
     width           INT NOT NULL,
     height          INT NOT NULL,
     defect_count    INT NOT NULL DEFAULT 0,
-    created_at      TIMESTAMPTZ DEFAULT now()
+    created_at      TIMESTAMPTZ DEFAULT now(),
+    -- 多扫描去重字段 (2026-07-20 修复: 同 wafer 多次扫描只保留一张主图聚类)
+    scan_seq        INT NOT NULL DEFAULT 1,         -- 同一 wafer 的扫描序号, 1-based
+    is_primary      BOOLEAN NOT NULL DEFAULT TRUE,  -- 是否当前主图 (聚类/匹配/像素图都走它)
+    superseded_by   UUID REFERENCES wafer_maps(id),-- 若被替代, 指向替代它的 wafer_map
+    merged_defect_count INT NOT NULL DEFAULT 0,     -- 合并后主图的有效 defect 总数
+    merged_from_count   INT NOT NULL DEFAULT 0,     -- 本主图合并自多少张 superseded 图
+    dedupe_note     TEXT                            -- 合并原因/扫描班次等
 );
+
+CREATE INDEX IF NOT EXISTS idx_wafer_maps_primary ON wafer_maps(wafer_id, is_primary);
+CREATE INDEX IF NOT EXISTS idx_wafer_maps_wafer_seq ON wafer_maps(wafer_id, scan_seq DESC);
+
+-- 幂等迁移: 兼容已有 DB (postgres 9.6+ 支持 ADD COLUMN IF NOT EXISTS)
+ALTER TABLE wafer_maps ADD COLUMN IF NOT EXISTS scan_seq INT NOT NULL DEFAULT 1;
+ALTER TABLE wafer_maps ADD COLUMN IF NOT EXISTS is_primary BOOLEAN NOT NULL DEFAULT TRUE;
+ALTER TABLE wafer_maps ADD COLUMN IF NOT EXISTS superseded_by UUID REFERENCES wafer_maps(id);
+ALTER TABLE wafer_maps ADD COLUMN IF NOT EXISTS merged_defect_count INT NOT NULL DEFAULT 0;
+ALTER TABLE wafer_maps ADD COLUMN IF NOT EXISTS merged_from_count INT NOT NULL DEFAULT 0;
+ALTER TABLE wafer_maps ADD COLUMN IF NOT EXISTS dedupe_note TEXT;
+CREATE INDEX IF NOT EXISTS idx_wafer_maps_primary ON wafer_maps(wafer_id, is_primary);
+CREATE INDEX IF NOT EXISTS idx_wafer_maps_wafer_seq ON wafer_maps(wafer_id, scan_seq DESC);
+
+-- 存量数据修复: 每个 wafer 只保留 created_at 最新一张为 primary, 其余标 superseded
+DO $$
+DECLARE
+    w RECORD;
+    keep_id UUID;
+    seq INT;
+    sup RECORD;
+BEGIN
+    FOR w IN SELECT DISTINCT wafer_id FROM wafer_maps LOOP
+        SELECT id INTO keep_id
+        FROM wafer_maps
+        WHERE wafer_id = w.wafer_id
+        ORDER BY created_at DESC, id DESC
+        LIMIT 1;
+        -- 重新计算 scan_seq
+        seq := 0;
+        FOR sup IN
+            SELECT id FROM wafer_maps
+            WHERE wafer_id = w.wafer_id
+            ORDER BY created_at ASC, id ASC
+        LOOP
+            seq := seq + 1;
+            IF sup.id = keep_id THEN
+                UPDATE wafer_maps
+                SET scan_seq = seq,
+                    is_primary = TRUE,
+                    superseded_by = NULL,
+                    merged_from_count = (
+                        SELECT COUNT(*) FROM wafer_maps wm2
+                        WHERE wm2.wafer_id = w.wafer_id AND wm2.id <> keep_id
+                    )
+                WHERE id = sup.id;
+            ELSE
+                UPDATE wafer_maps
+                SET scan_seq = seq,
+                    is_primary = FALSE,
+                    superseded_by = keep_id
+                WHERE id = sup.id;
+            END IF;
+        END LOOP;
+    END LOOP;
+END $$;
 
 CREATE TABLE IF NOT EXISTS defects (
     id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),

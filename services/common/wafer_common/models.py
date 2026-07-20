@@ -82,6 +82,13 @@ class WaferMap(Base):
     height = Column(Integer, nullable=False)
     defect_count = Column(Integer, nullable=False, default=0)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
+    # 多扫描去重字段 (2026-07-20): 同 wafer 多次扫描只一张主图参与聚类/匹配
+    scan_seq = Column(Integer, nullable=False, default=1)
+    is_primary = Column(Boolean, nullable=False, default=True)
+    superseded_by = Column(UUID(as_uuid=True), ForeignKey("wafer_maps.id"), nullable=True)
+    merged_defect_count = Column(Integer, nullable=False, default=0)
+    merged_from_count = Column(Integer, nullable=False, default=0)
+    dedupe_note = Column(Text, nullable=True)
 
 
 class Defect(Base):

@@ -187,10 +187,12 @@ def main():
     while True:
         try:
             with session_scope() as s:
+                # 2026-07-20: 只处理主图 (is_primary=TRUE). 已被 superseded 的 wafer_map
+                # 的 defects 已经被合并到新主图, 不需要再单独聚类, 节省资源.
                 rows = s.execute(
                     """SELECT wm.id FROM wafer_maps wm
                        LEFT JOIN defect_clusters c ON c.wafer_map_id = wm.id
-                       WHERE c.id IS NULL
+                       WHERE c.id IS NULL AND wm.is_primary=TRUE
                        ORDER BY wm.created_at DESC LIMIT 5"""
                 ).all()
             for (mid,) in rows:

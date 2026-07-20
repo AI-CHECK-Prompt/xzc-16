@@ -12,6 +12,8 @@ from .features import (
     class_code_map,
 )
 from .wafer_map import WaferMap, decode_wafer_map
+from .wafer_dedupe import supersede_and_merge, get_primary_meta
+from .migrate import apply_pending
 from .logging import get_logger
 
 __all__ = [
@@ -20,5 +22,7 @@ __all__ = [
     "TenantContext", "tenant_filter",
     "normalize_coordinates", "defect_features", "class_code_map",
     "WaferMap", "decode_wafer_map",
+    "supersede_and_merge", "get_primary_meta",
+    "apply_pending",
     "get_logger",
 ]
