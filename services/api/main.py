@@ -281,6 +281,13 @@ def top_matches(wafer_id: str):
     """
     Top-N 相似度 (取主图 is_primary=TRUE).
     2026-07-20: 同上, 锁定主图, 透出多图元数据, 防止跨扫描错比.
+    2026-07-20 (多聚类修复):
+      修复前 ① SELECT 漏了 dc.cluster_idx → 响应无 cluster 归属;
+              ② ORDER BY 缺 tie-breaker → 同 rank 多 cluster 行物理顺序任意;
+              ③ Python 用 (rank, pattern) 聚合 → 跨 cluster 合并, 4 聚类 wafer
+                 上前 3 聚类样本完全相同, 工程师无法按相似度判断失效复发.
+      修复后 SELECT 拿 cluster_idx; ORDER BY 强制 (cluster_idx, rank, sample_id);
+             每行 cluster_matches 独立返回, 不再合并.
     """
     with session_scope() as s:
         owner = s.execute(
@@ -312,20 +319,29 @@ def top_matches(wafer_id: str):
             "SELECT merged_from_count FROM wafer_maps WHERE id=:m",
             {"m": str(map_id)},
         ).first()[0]
+        # 关键: dc.cluster_idx 进 SELECT; ORDER BY 强制 (cluster_idx, rank, sample_id)
+        # sample_id 兜底, 防止物理顺序漂移
         rows = s.execute(
-            """SELECT cm.rank, cm.similarity, cs.id, cs.pattern, cs.label
+            """SELECT dc.cluster_idx, cm.rank, cm.similarity,
+                      cs.id, cs.pattern, cs.label
                FROM cluster_matches cm
                JOIN defect_clusters dc ON dc.id = cm.cluster_id
                JOIN cluster_samples cs ON cs.id = cm.sample_id
                WHERE dc.wafer_map_id=:m
-               ORDER BY dc.cluster_idx, cm.rank""", {"m": str(map_id)}).all()
+               ORDER BY dc.cluster_idx, cm.rank, cs.id""",
+            {"m": str(map_id)},
+        ).all()
+    # 每行 cluster_match 独立返回, 不再做 (rank, pattern) 跨 cluster 合并
     out = []
-    for rank, sim, sid, pat, lbl in rows:
-        if not out or out[-1]["rank"] != rank or out[-1]["pattern"] != pat:
-            out.append({"cluster_rank": rank, "similarity": float(sim),
-                        "sample_id": str(sid), "pattern": pat, "label": lbl})
-        else:
-            out[-1]["similarity"] = max(out[-1]["similarity"], float(sim))
+    for cluster_idx, rank, sim, sid, pat, lbl in rows:
+        out.append({
+            "cluster_idx": int(cluster_idx),
+            "cluster_rank": int(rank),
+            "similarity": float(sim),
+            "sample_id": str(sid),
+            "pattern": pat,
+            "label": lbl,
+        })
     return {
         "wafer_map_id": str(map_id),
         "scan_seq": scan_seq,
@@ -435,11 +451,13 @@ def trace(wafer_id: str):
                 """SELECT cluster_idx, pattern, score, defect_count, corrected
                    FROM defect_clusters WHERE wafer_map_id=:m ORDER BY cluster_idx""",
                 {"m": str(mid)}).all()
+            # 关键: 加 dc.cluster_idx + sample_id 兜底排序, 与 top_matches 一致
             top = s.execute(
-                """SELECT cm.rank, cm.similarity, cs.label
+                """SELECT dc.cluster_idx, cm.rank, cm.similarity, cs.label
                    FROM cluster_matches cm JOIN cluster_samples cs ON cs.id=cm.sample_id
                    JOIN defect_clusters dc ON dc.id=cm.cluster_id
-                   WHERE dc.wafer_map_id=:m ORDER BY dc.cluster_idx, cm.rank""",
+                   WHERE dc.wafer_map_id=:m
+                   ORDER BY dc.cluster_idx, cm.rank, cs.id""",
                 {"m": str(mid)}).all()
             maps.append({
                 "id": str(mid), "source": src, "width": ww, "height": hh,
@@ -450,8 +468,8 @@ def trace(wafer_id: str):
                 "dedupe_note": note,
                 "clusters": [{"idx": c[0], "pattern": c[1], "score": float(c[2]),
                               "defect_count": c[3], "corrected": c[4]} for c in cs],
-                "top_matches": [{"rank": t[0], "similarity": float(t[1]),
-                                 "label": t[2]} for t in top],
+                "top_matches": [{"cluster_idx": int(t[0]), "rank": int(t[1]),
+                                 "similarity": float(t[2]), "label": t[3]} for t in top],
             })
         # 5) corrections
         crs = s.execute(

@@ -62,6 +62,16 @@ def main():
         f'python {os.path.join(ROOT, "scripts", "regression_wafer_dedupe.py")}',
         shell=True,
     )
+    if r.returncode != 0:
+        print("!!! wafer_dedupe 回归失败, 跳过后续回归")
+        sys.exit(r.returncode)
+
+    print("\n=== 6. 跑多聚类 wafer Top-N 错位回归 (2026-07-20 修复) ===")
+    r = subprocess.run(
+        f'API_BASE={api} HSMS_HOST=hsms-ingestor HSMS_PORT=7000 '
+        f'python {os.path.join(ROOT, "scripts", "regression_top_matches_per_cluster.py")}',
+        shell=True,
+    )
     sys.exit(r.returncode)
 
 

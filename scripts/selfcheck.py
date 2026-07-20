@@ -96,9 +96,19 @@ def main():
     if not matches:
         fail("no top matches")
     top = matches[0]
-    ok(f"top match: rank={top['cluster_rank']} pattern={top['pattern']} sim={top['similarity']:.3f} label={top['label']}")
+    # 2026-07-20 (多聚类修复后): 每行带 cluster_idx, 校验至少存在
+    if "cluster_idx" not in top:
+        fail(f"top-match missing cluster_idx (修复前 bug): {top}")
+    ok(f"top match: cluster=#{top['cluster_idx']} rank={top['cluster_rank']} "
+       f"pattern={top['pattern']} sim={top['similarity']:.3f} label={top['label']}")
     if top["similarity"] <= 0:
         fail("similarity must > 0")
+    # 校验: matches 数量 = clusters 数量 * TOP_N(默认 3)
+    n_top = len(matches.get("matches", []))
+    n_clusters = len(cls)
+    if n_top != n_clusters * 3:
+        fail(f"top-matches count mismatch: matches={n_top} clusters={n_clusters}*3 (TOP_N)")
+    ok(f"top-matches per-cluster 独立: {n_clusters} 聚类 * 3 = {n_top} 行 (无跨聚类合并)")
 
     step("7", "人工修正回流")
     target = cls[0]

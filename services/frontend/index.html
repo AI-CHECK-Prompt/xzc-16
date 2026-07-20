@@ -189,11 +189,12 @@
         </div>
 
         <div class="card">
-          <h2>Top-N 历史相似度</h2>
+          <h2>Top-N 历史相似度 <span style="font-size:11px; color:#94a3b8; font-weight:400;">(按聚类分组, 每聚类独立 Top-3)</span></h2>
           <table>
-            <thead><tr><th>排名</th><th>模式</th><th>相似度</th><th>标签</th></tr></thead>
+            <thead><tr><th>聚类</th><th>排名</th><th>模式</th><th>相似度</th><th>标签</th></tr></thead>
             <tbody>
-              <tr v-for="m in topMatches" :key="m.sample_id+m.cluster_rank">
+              <tr v-for="m in topMatches" :key="m.cluster_idx+'-'+m.cluster_rank+'-'+m.sample_id">
+                <td><b>#{{ m.cluster_idx }}</b></td>
                 <td>#{{ m.cluster_rank }}</td>
                 <td><span class="pill" :class="m.pattern.toLowerCase()">{{ m.pattern }}</span></td>
                 <td>{{ (m.similarity*100).toFixed(1) }}%</td>
@@ -296,10 +297,10 @@
               </span>
             </div>
             <details>
-              <summary style="font-size:12px; color:#94a3b8; cursor:pointer;">Top-N 相似度</summary>
+              <summary style="font-size:12px; color:#94a3b8; cursor:pointer;">Top-N 相似度 (按聚类)</summary>
               <table style="margin-top:6px;">
-                <tr v-for="t in m.top_matches" :key="t.rank">
-                  <td style="font-size:12px;">#{{ t.rank }} · {{ t.label }} · {{ (t.similarity*100).toFixed(1) }}%</td>
+                <tr v-for="t in m.top_matches" :key="t.cluster_idx+'-'+t.rank+'-'+t.label">
+                  <td style="font-size:12px;">聚类 #{{ t.cluster_idx }} · 排名 #{{ t.rank }} · {{ t.label }} · {{ (t.similarity*100).toFixed(1) }}%</td>
                 </tr>
               </table>
             </details>
