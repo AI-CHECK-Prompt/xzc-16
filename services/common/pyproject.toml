@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "wafer-common"
+version = "0.1.0"
+description = "Shared utilities for defect atlas platform"
+requires-python = ">=3.10"
+dependencies = [
+    "sqlalchemy>=2.0",
+    "psycopg2-binary>=2.9",
+    "minio>=7.2",
+    "pydantic>=2.5",
+    "pydantic-settings>=2.1",
+    "numpy>=1.26",
+    "scikit-learn>=1.4",
+    "fastapi>=0.110",
+    "uvicorn[standard]>=0.27",
+]
+
+[tool.setuptools.packages.find]
+include = ["wafer_common*"]
