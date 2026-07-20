@@ -25,13 +25,23 @@ def _tenant(s, code):
 
 
 def _upsert_equipment(s, tenant_id, after):
+    # 2026-07-20 修复: EAM 状态变更被原样同步
+    # 修复前 ① status 字段在 INSERT 时硬编码 'IDLE', 直接吞掉 EAM 推过来的状态
+    #          ② ON CONFLICT DO UPDATE 的 SET 子句完全没列 status,
+    #             所以 EAM 把 IDLE -> MAINTENANCE 的事件来了, 走的是 UPDATE 分支,
+    #             但 status 列根本没被 SET, 数据库里就一直停在 IDLE
+    #          结果: 工程师在 EAM 切状态, 几分钟后设备状态总览/全链路追溯里
+    #                这台机还显示 IDLE; lot_events 已经记了新事件, 反向追溯直接矛盾.
+    # 修复后 status 走 EXCLUDED.status (EAM 给啥就存啥), 缺省回退 'IDLE' 兜底.
     s.execute(
         """INSERT INTO equipment(tenant_id, eam_id, name, model, stage, status, updated_at)
-           VALUES (:t, :e, :n, :m, :st, 'IDLE', now())
+           VALUES (:t, :e, :n, :m, :st, :stt, now())
            ON CONFLICT (tenant_id, eam_id) DO UPDATE
-           SET name=EXCLUDED.name, model=EXCLUDED.model, stage=EXCLUDED.stage, updated_at=now()""",
+           SET name=EXCLUDED.name, model=EXCLUDED.model, stage=EXCLUDED.stage,
+               status=EXCLUDED.status, updated_at=now()""",
         {"t": str(tenant_id), "e": after["eam_id"], "n": after["name"],
-         "m": after.get("model"), "st": after.get("stage")},
+         "m": after.get("model"), "st": after.get("stage"),
+         "stt": after.get("status", "IDLE")},
     )
 
 

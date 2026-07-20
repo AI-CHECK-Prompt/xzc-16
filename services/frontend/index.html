@@ -39,6 +39,12 @@
   .pill.random { background: #95a5a6; color: #000; }
   .pill.running { background: #3498db; color: #fff; }
   .pill.done { background: #2ecc71; color: #fff; }
+  /* 2026-07-20: 设备状态总览 - 复用现有 pill 风格 */
+  .pill.idle { background: #64748b; color: #fff; }
+  .pill.maintenance { background: #f59e0b; color: #000; }
+  .pill.down { background: #ef4444; color: #fff; }
+  .pill.running, .pill.running-eqpt { background: #3498db; color: #fff; }
+  .stat-fresh { box-shadow: 0 0 0 1px #38bdf8 inset; }
   .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
   .grid3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 16px; }
   .stat { background: #1e293b; border: 1px solid #334155; padding: 12px; border-radius: 8px; }
@@ -82,6 +88,7 @@
     <nav>
       <div class="section">导航</div>
       <div class="item" :class="{active: view==='dashboard'}" @click="view='dashboard'">📊 概览</div>
+      <div class="item" :class="{active: view==='equipment'}" @click="view='equipment'; loadEquipment()">🛠️ 设备状态总览</div>
       <div class="item" :class="{active: view==='lots'}" @click="view='lots'; loadLots()">📦 Lot 列表</div>
 
       <div class="section" v-if="wafers.length">晶圆</div>
@@ -114,6 +121,37 @@
             Top-N 历史相似度比对 · 人工修正回流 · 批次全链路追溯 · 多租户隔离 ·
             接入仿真器+核心接口自检脚本。良率归因(百亿级多维下钻+PDF 报告)纳入第二期。
           </p>
+        </div>
+      </div>
+
+      <!-- 设备状态总览 (2026-07-20 修复: 之前该页缺失, 工程师切完 EAM 状态无渠道核验) -->
+      <div v-if="view==='equipment'">
+        <div class="card">
+          <h2>设备状态总览 <span style="font-size:11px; color:#94a3b8; font-weight:400;">(EAM CDC 同步 · 每 {{ equipRefreshSec }}s 自动刷新)</span>
+            <button class="ghost" style="float:right; font-size:12px;" @click="loadEquipment()">手动刷新</button>
+          </h2>
+          <div class="grid3" style="margin-bottom:12px;">
+            <div class="stat"><div class="v">{{ equipSummary.IDLE || 0 }}</div><div class="l">IDLE</div></div>
+            <div class="stat"><div class="v">{{ equipSummary.RUNNING || 0 }}</div><div class="l">RUNNING</div></div>
+            <div class="stat"><div class="v">{{ equipSummary.MAINTENANCE || 0 }}</div><div class="l">MAINTENANCE</div></div>
+            <div class="stat"><div class="v">{{ equipSummary.DOWN || 0 }}</div><div class="l">DOWN</div></div>
+            <div class="stat"><div class="v">{{ equipment.length }}</div><div class="l">设备总数</div></div>
+            <div class="stat"><div class="v">{{ equipFreshCount }}</div><div class="l">5 分钟内变更</div></div>
+          </div>
+          <table>
+            <thead><tr><th>EAM ID</th><th>名称</th><th>工序</th><th>型号</th><th>状态</th><th>最近同步</th></tr></thead>
+            <tbody>
+              <tr v-for="e in equipment" :key="e.id" :class="{'stat-fresh': isFresh(e)}">
+                <td><code>{{ e.eam_id }}</code></td>
+                <td>{{ e.name }}</td>
+                <td>{{ e.stage }}</td>
+                <td style="color:#94a3b8; font-size:12px;">{{ e.model }}</td>
+                <td><span class="pill" :class="(e.status || 'IDLE').toLowerCase()">{{ e.status || 'IDLE' }}</span></td>
+                <td style="font-size:11px; color:#94a3b8;">{{ e.updated_at || '-' }}</td>
+              </tr>
+              <tr v-if="!equipment.length"><td colspan="6" class="empty">暂无设备, 等待 EAM CDC 同步...</td></tr>
+            </tbody>
+          </table>
         </div>
       </div>
 
@@ -253,6 +291,12 @@
                 <div>{{ trace.equipment?.name || '-' }} ({{ trace.equipment?.eam_id }})</div>
                 <div>工序: {{ trace.equipment?.stage }}</div>
                 <div>型号: {{ trace.equipment?.model }}</div>
+                <div v-if="trace.equipment?.status">
+                  状态: <span class="pill" :class="(trace.equipment.status).toLowerCase()">{{ trace.equipment.status }}</span>
+                  <span v-if="trace.equipment?.updated_at" style="font-size:11px; color:#94a3b8; margin-left:6px;">
+                    最近同步 {{ trace.equipment.updated_at }}
+                  </span>
+                </div>
               </div>
             </div>
             <div>
@@ -357,6 +401,11 @@ createApp({
     const correctTarget = ref(null);
     const correctForm = ref({ corrected_pattern: "Cluster", corrected_by: "OP0001", note: "" });
     const patterns = ["Ring", "Cluster", "Edge", "Line", "Scratch", "Random"];
+    // 2026-07-20: 设备状态总览
+    const equipment = ref([]);
+    const equipSummary = ref({ IDLE: 0, RUNNING: 0, MAINTENANCE: 0, DOWN: 0 });
+    const equipFreshCount = ref(0);
+    const equipRefreshSec = 5;
 
     const primaryScanSeq = Vue.computed(() => {
       const m = trace.value.wafer_maps?.find(x => x.is_primary);
@@ -386,6 +435,25 @@ createApp({
     async function loadWafers(lotId) {
       wafers.value = await get(`/api/lots/${lotId}/wafers`);
       view.value = "lots";
+    }
+    // 2026-07-20: 设备状态总览 - 拉一次 /api/equipment, 客户端算汇总
+    async function loadEquipment() {
+      const rows = await get("/api/equipment");
+      equipment.value = rows;
+      const sum = { IDLE: 0, RUNNING: 0, MAINTENANCE: 0, DOWN: 0 };
+      for (const e of rows) {
+        const s = (e.status || "IDLE").toUpperCase();
+        if (s in sum) sum[s] += 1; else sum[s] = 1;
+      }
+      equipSummary.value = sum;
+      const cutoff = Date.now() - 5 * 60 * 1000;
+      equipFreshCount.value = rows.filter(e =>
+        e.updated_at && new Date(e.updated_at).getTime() >= cutoff
+      ).length;
+    }
+    function isFresh(e) {
+      if (!e.updated_at) return false;
+      return (Date.now() - new Date(e.updated_at).getTime()) < 5 * 60 * 1000;
     }
 
     async function loadWaferDetail() {
@@ -444,11 +512,23 @@ createApp({
       } catch (e) { console.warn("auto-load skipped:", e); }
     });
 
+    // 2026-07-20: 设备状态总览每 equipRefreshSec 秒自动刷新
+    let equipTimer = null;
+    function startEquipPolling() {
+      if (equipTimer) return;
+      equipTimer = setInterval(() => {
+        if (view.value === "equipment") loadEquipment();
+      }, equipRefreshSec * 1000);
+    }
+    watch(view, (v) => { if (v === "equipment") startEquipPolling(); });
+    startEquipPolling();
+
     return {
       apiBase, tenant, view, stats, lots, wafers, selectedWafer,
       clusters, topMatches, trace, traceMaps, clusterMeta, correctTarget, correctForm, patterns,
       primaryScanSeq, supersededIndex,
-      loadLots, loadWafers, loadWaferDetail, loadTrace,
+      equipment, equipSummary, equipFreshCount, equipRefreshSec, isFresh,
+      loadLots, loadWafers, loadWaferDetail, loadTrace, loadEquipment,
       openCorrect, submitCorrect,
     };
   }

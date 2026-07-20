@@ -10,11 +10,17 @@ API 服务: FastAPI, 多租户上下文
 - POST /api/clusters/{id}/correct        人工修正回流
 - GET  /api/wafers/{wafer_id}/wafer-maps 列出该 wafer 全部 wafer_map (含 superseded)
 - GET  /api/trace/{wafer_id}             全链路追溯
+- GET  /api/equipment                    设备状态总览
 - GET  /api/healthz
 - GET  /api/stats
 
 2026-07-20 修复: 同 wafer 多扫描只取主图聚类/匹配/像素图, 旧图标 superseded,
 defects 去重合并到新主图; 接口透出多图元数据 (scan_seq / merged_from_count / total_wafer_maps)
+2026-07-20 修复: EAM 设备状态变更端到端可同步
+- 修复前 trace 接口 SELECT 不带 e.status, 响应也不返回 equipment.status,
+  "设备状态总览"页没法基于真实 status 渲染; 即使 CDC 端已经修了, API 这层
+  仍然把 status 字段吃掉, 工程师看到的还是 IDLE
+- 修复后 trace 端点 SELECT 拿 e.status + updated_at, 透出在 equipment 节
 """
 import io
 import os
@@ -414,15 +420,25 @@ def trace(wafer_id: str):
             raise HTTPException(404, "wafer not found in tenant")
         wafer_id_v, wafer_no, yp, scanned_at, lot_id, lot_no, product, started, finished, status = w
         # 2) equipment / recipe
+        # 2026-07-20: SELECT 拿 e.status + updated_at, 透出在 equipment 节,
+        # 避免"wafer 的 lot_events 已经记了 stage, 但追溯页 equipment 永远 IDLE"
         er = s.execute(
-            """SELECT e.eam_id, e.name, e.model, e.stage, r.rms_id, r.version
+            """SELECT e.eam_id, e.name, e.model, e.stage, e.status, e.updated_at,
+                      r.rms_id, r.version
                FROM wafers w
                LEFT JOIN equipment e ON w.eqpt_id=e.id
                LEFT JOIN recipes r ON w.recipe_id=r.id
                WHERE w.id=:w AND w.tenant_id=:t""",
             {"w": wafer_id, "t": TenantContext.get()}).first()
-        eqpt = {"eam_id": er[0], "name": er[1], "model": er[2], "stage": er[3]} if er else {}
-        recipe = {"rms_id": er[4], "version": er[5]} if er else {}
+        eqpt = {}
+        recipe = {}
+        if er:
+            eqpt = {
+                "eam_id": er[0], "name": er[1], "model": er[2], "stage": er[3],
+                "status": er[4],
+                "updated_at": er[5].isoformat() if er[5] else None,
+            }
+            recipe = {"rms_id": er[6], "version": er[7]}
         # 3) lot events
         ev_rows = s.execute(
             """SELECT le.event_ts, le.stage, e.eam_id, e.name, r.rms_id, r.version, o.badge_no
@@ -537,6 +553,36 @@ def list_wafer_maps(wafer_id: str):
         "dedupe_note": r[11],
         "created_at": r[12].isoformat(),
         "n_clusters": r[13],
+    } for r in rows]
+
+
+# ---------- 设备状态总览 (2026-07-20 修复: 之前没有该端点, 前端没法直接渲染总览页) ----------
+@app.get("/api/equipment")
+def list_equipment():
+    """
+    设备状态总览: 当前租户下所有设备的当前 EAM 状态.
+    - 修复前: 这条端点不存在, 前端"设备状态总览"页拿不到数据, 即便 CDC 端修了
+              equipment.status 同步, 工程师依旧没有渠道去查看.
+    - 修复后: 一次拉所有设备, status 字段就是 EAM 最近一次同步进来的值,
+              updated_at 用于前端排序/闪烁"最近 N 分钟变更过"标识.
+    """
+    with session_scope() as s:
+        rows = s.execute(
+            """SELECT e.id, e.eam_id, e.name, e.model, e.stage,
+                      e.status, e.updated_at
+               FROM equipment e
+               WHERE e.tenant_id=:t
+               ORDER BY e.stage, e.eam_id""",
+            {"t": TenantContext.get()},
+        ).all()
+    return [{
+        "id": str(r[0]),
+        "eam_id": r[1],
+        "name": r[2],
+        "model": r[3],
+        "stage": r[4],
+        "status": r[5] or "IDLE",
+        "updated_at": r[6].isoformat() if r[6] else None,
     } for r in rows]
 
 
