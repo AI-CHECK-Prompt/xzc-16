@@ -72,6 +72,32 @@ _BUILTIN = [
         END $$;
         """,
     ),
+    (
+        "2026-07-20-top-matches-cluster-idx",
+        """
+        CREATE INDEX IF NOT EXISTS idx_cluster_matches_cluster_rank
+            ON cluster_matches(cluster_id, rank);
+        CREATE INDEX IF NOT EXISTS idx_defect_clusters_map_idx
+            ON defect_clusters(wafer_map_id, cluster_idx);
+        """,
+    ),
+    (
+        "2026-07-21-attribution-segmentation",
+        """
+        -- Lot 良率切碎 + 归因聚合 (SPC 第二期归因修复)
+        ALTER TABLE lot_yield_rolling
+            ADD COLUMN IF NOT EXISTS min_yield DOUBLE PRECISION;
+        ALTER TABLE lot_yield_rolling
+            ADD COLUMN IF NOT EXISTS event_n INT;
+        ALTER TABLE lot_yield_rolling
+            ADD COLUMN IF NOT EXISTS span_seconds INT;
+        TRUNCATE lot_yield_rolling;
+        CREATE UNIQUE INDEX IF NOT EXISTS uq_lot_yield_rolling_seg
+            ON lot_yield_rolling (tenant_id, lot_id, eqpt_id, window_start);
+        CREATE UNIQUE INDEX IF NOT EXISTS uq_attribution_lot_eqpt_param
+            ON attribution_results (tenant_id, lot_id, eqpt_id, param_name);
+        """,
+    ),
 ]
 
 
