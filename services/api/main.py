@@ -606,8 +606,13 @@ class _ReplayReq(BaseModel):
     to_ts: str
 
 
-def _spc_westgard_check(series, enabled, baseline_mean=None, baseline_std=None):
-    """内嵌 Westgard, 与 spc_engine 保持一致. baseline 缺省时用 series 自身."""
+def _spc_westgard_check(series, enabled, baseline_mean=None, baseline_std=None,
+                        timestamps=None, max_gap_s=300.0):
+    """内嵌 Westgard, 与 spc_engine 保持一致. baseline 缺省时用 series 自身.
+
+    2026-07-21 fix: 加采样间隔门控 (timestamps + max_gap_s), 抑制换班/维护期间
+    的"小时级跨度"伪 R-4s 告警. timestamps 缺省时保持历史行为.
+    """
     if not series:
         return []
     if baseline_mean is None or baseline_std is None:
@@ -622,11 +627,29 @@ def _spc_westgard_check(series, enabled, baseline_mean=None, baseline_std=None):
     es = set(enabled or [])
     last = series[-1]
     last_idx = len(series) - 1
+    gap_guard = bool(timestamps) and len(timestamps) >= 2
     sev = {"1-3s": "P2", "R-4s": "P2", "2-2s": "P3", "4-1s": "P3", "10-x": "P3"}
+
+    def _gap_ok(n):
+        if not gap_guard:
+            return True
+        for i in range(len(timestamps) - n + 1, len(timestamps)):
+            try:
+                ts, prev = timestamps[i], timestamps[i - 1]
+                if isinstance(ts, datetime) and isinstance(prev, datetime):
+                    g = (ts - prev).total_seconds()
+                else:
+                    g = float(ts) - float(prev)
+            except Exception:
+                return False
+            if g < 0 or g > max_gap_s:
+                return False
+        return True
+
     if "1-3s" in es and abs(last - mean) > 3 * std:
         alerts.append({"rule_code": "1-3s", "message": f"点 {last:.4g} 越 ±3σ",
                        "severity": sev["1-3s"], "index": last_idx})
-    if "2-2s" in es and len(series) >= 2:
+    if "2-2s" in es and len(series) >= 2 and _gap_ok(2):
         a, b = series[-2], series[-1]
         if (a - mean) > 2 * std and (b - mean) > 2 * std:
             alerts.append({"rule_code": "2-2s", "message": "连续 2 点同侧 +2σ",
@@ -634,7 +657,7 @@ def _spc_westgard_check(series, enabled, baseline_mean=None, baseline_std=None):
         elif (mean - a) > 2 * std and (mean - b) > 2 * std:
             alerts.append({"rule_code": "2-2s", "message": "连续 2 点同侧 -2σ",
                            "severity": sev["2-2s"], "index": last_idx})
-    if "4-1s" in es and len(series) >= 4:
+    if "4-1s" in es and len(series) >= 4 and _gap_ok(4):
         w = series[-4:]
         if all((x - mean) > std for x in w):
             alerts.append({"rule_code": "4-1s", "message": "连续 4 点同侧 +1σ",
@@ -642,7 +665,7 @@ def _spc_westgard_check(series, enabled, baseline_mean=None, baseline_std=None):
         elif all((mean - x) > std for x in w):
             alerts.append({"rule_code": "4-1s", "message": "连续 4 点同侧 -1σ",
                            "severity": sev["4-1s"], "index": last_idx})
-    if "10-x" in es and len(series) >= 10:
+    if "10-x" in es and len(series) >= 10 and _gap_ok(10):
         w = series[-10:]
         if all(x > mean for x in w):
             alerts.append({"rule_code": "10-x", "message": "连续 10 点在均值上方",
@@ -650,10 +673,19 @@ def _spc_westgard_check(series, enabled, baseline_mean=None, baseline_std=None):
         elif all(x < mean for x in w):
             alerts.append({"rule_code": "10-x", "message": "连续 10 点在均值下方",
                            "severity": sev["10-x"], "index": last_idx})
-    if "R-4s" in es and len(series) >= 2:
+    if "R-4s" in es and len(series) >= 2 and _gap_ok(2):
         if abs(series[-1] - series[-2]) > 4 * std:
+            gap_note = ""
+            if gap_guard:
+                try:
+                    g = (timestamps[-1] - timestamps[-2]).total_seconds() \
+                        if isinstance(timestamps[-1], datetime) \
+                        else float(timestamps[-1]) - float(timestamps[-2])
+                    gap_note = f", gap={g:.0f}s"
+                except Exception:
+                    pass
             alerts.append({"rule_code": "R-4s",
-                           "message": f"相邻 2 点跨度 {abs(series[-1] - series[-2]):.4g} > 4σ",
+                           "message": f"相邻 2 点跨度 {abs(series[-1] - series[-2]):.4g} > 4σ{gap_note}",
                            "severity": sev["R-4s"], "index": last_idx})
     return alerts
 
@@ -839,10 +871,14 @@ def spc_attribution(lot_id: str, x_tenant_id: str = Header(default="demo")):
 
 @app.post("/api/spc/replay")
 def spc_replay(req: _ReplayReq, x_tenant_id: str = Header(default="demo")):
-    """历史回放: 用当时 cpk_config 跑 Westgard, 返回应触发的告警 (不真写库)."""
+    """历史回放: 用当时 cpk_config 跑 Westgard, 返回应触发的告警 (不真写库).
+
+    2026-07-21 fix: 同步拉 ts 喂给 _spc_westgard_check, 走采样间隔门控,
+    避免历史数据中换班/维护点位的伪 R-4s.
+    """
     with session_scope() as s:
         rows = s.execute(
-            """SELECT value FROM eqpt_params
+            """SELECT ts, value FROM eqpt_params
                WHERE tenant_id=:t AND eqpt_id=:e AND param_name=:p
                  AND ts >= :f AND ts <= :to ORDER BY ts ASC""",
             {"t": TenantContext.get(), "e": req.eqpt_id, "p": req.param,
@@ -853,9 +889,10 @@ def spc_replay(req: _ReplayReq, x_tenant_id: str = Header(default="demo")):
                WHERE tenant_id=:t AND param_name=:p LIMIT 1""",
             {"t": TenantContext.get(), "p": req.param},
         ).first()
-    vals = [r[0] for r in rows]
+    vals = [r[1] for r in rows]
+    ts_list = [r[0] for r in rows]
     enabled = cfg[0] if cfg and cfg[0] else ["1-3s", "2-2s", "R-4s", "4-1s", "10-x"]
-    alerts = _spc_westgard_check(vals, enabled)
+    alerts = _spc_westgard_check(vals, enabled, timestamps=ts_list)
     return {"samples": len(vals), "enabled_rules": list(enabled),
             "would_alert": alerts, "from_ts": req.from_ts, "to_ts": req.to_ts,
             "eqpt_id": req.eqpt_id, "param": req.param}
