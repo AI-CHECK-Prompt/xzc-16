@@ -3,6 +3,7 @@
 - 等待所有容器 healthy
 - 等待数据流入(wafer_map >= 1)
 - 跑 selfcheck.py
+- 跑 SPC 自检 (第二期)
 """
 import os
 import sys
@@ -72,7 +73,20 @@ def main():
         f'python {os.path.join(ROOT, "scripts", "regression_top_matches_per_cluster.py")}',
         shell=True,
     )
-    sys.exit(r.returncode)
+    if r.returncode != 0:
+        print("!!! top_matches_per_cluster 回归失败, 跳过 SPC 自检")
+        sys.exit(r.returncode)
+
+    print("\n=== 7. 跑 SPC 第二期核心接口自检 (2026-07-21) ===")
+    r = subprocess.run(
+        f'API_BASE={api} python {os.path.join(ROOT, "scripts", "selfcheck_spc.py")}',
+        shell=True,
+    )
+    if r.returncode != 0:
+        print("!!! SPC 自检失败")
+        sys.exit(r.returncode)
+
+    print("\n=== ALL CHECKS PASSED ===")
 
 
 if __name__ == "__main__":

@@ -586,6 +586,281 @@ def list_equipment():
     } for r in rows]
 
 
+# ============================================================
+# SPC 第二期接口 (2026-07-21)
+# - /api/spc/cpk         : 滚动 Cpk 时序
+# - /api/spc/chart       : 控制图 (Xbar-R/I-MR/p-chart, 含 ±3σ/UCL/CL/LCL)
+# - /api/spc/alerts      : 告警清单(含工单号)
+# - /api/spc/health      : 设备健康度评分 + RUL
+# - /api/spc/attribution : Lot 嫌疑设备
+# - /api/spc/replay      : 历史数据"如果当时有 Cpk 告警"回放
+# 设计: 全部以 X-Tenant-Id 头隔离, 通过 TenantContext 注入
+# ============================================================
+
+import math as _math
+
+class _ReplayReq(BaseModel):
+    eqpt_id: str
+    param: str
+    from_ts: str
+    to_ts: str
+
+
+def _spc_westgard_check(series, enabled, baseline_mean=None, baseline_std=None):
+    """内嵌 Westgard, 与 spc_engine 保持一致. baseline 缺省时用 series 自身."""
+    if not series:
+        return []
+    if baseline_mean is None or baseline_std is None:
+        n = len(series)
+        m = sum(series) / n
+        v = sum((x - m) ** 2 for x in series) / max(n - 1, 1)
+        baseline_mean, baseline_std = m, _math.sqrt(v) if v > 0 else 0
+    if baseline_std <= 0:
+        return []
+    mean, std = baseline_mean, baseline_std
+    alerts = []
+    es = set(enabled or [])
+    last = series[-1]
+    last_idx = len(series) - 1
+    sev = {"1-3s": "P2", "R-4s": "P2", "2-2s": "P3", "4-1s": "P3", "10-x": "P3"}
+    if "1-3s" in es and abs(last - mean) > 3 * std:
+        alerts.append({"rule_code": "1-3s", "message": f"点 {last:.4g} 越 ±3σ",
+                       "severity": sev["1-3s"], "index": last_idx})
+    if "2-2s" in es and len(series) >= 2:
+        a, b = series[-2], series[-1]
+        if (a - mean) > 2 * std and (b - mean) > 2 * std:
+            alerts.append({"rule_code": "2-2s", "message": "连续 2 点同侧 +2σ",
+                           "severity": sev["2-2s"], "index": last_idx})
+        elif (mean - a) > 2 * std and (mean - b) > 2 * std:
+            alerts.append({"rule_code": "2-2s", "message": "连续 2 点同侧 -2σ",
+                           "severity": sev["2-2s"], "index": last_idx})
+    if "4-1s" in es and len(series) >= 4:
+        w = series[-4:]
+        if all((x - mean) > std for x in w):
+            alerts.append({"rule_code": "4-1s", "message": "连续 4 点同侧 +1σ",
+                           "severity": sev["4-1s"], "index": last_idx})
+        elif all((mean - x) > std for x in w):
+            alerts.append({"rule_code": "4-1s", "message": "连续 4 点同侧 -1σ",
+                           "severity": sev["4-1s"], "index": last_idx})
+    if "10-x" in es and len(series) >= 10:
+        w = series[-10:]
+        if all(x > mean for x in w):
+            alerts.append({"rule_code": "10-x", "message": "连续 10 点在均值上方",
+                           "severity": sev["10-x"], "index": last_idx})
+        elif all(x < mean for x in w):
+            alerts.append({"rule_code": "10-x", "message": "连续 10 点在均值下方",
+                           "severity": sev["10-x"], "index": last_idx})
+    if "R-4s" in es and len(series) >= 2:
+        if abs(series[-1] - series[-2]) > 4 * std:
+            alerts.append({"rule_code": "R-4s",
+                           "message": f"相邻 2 点跨度 {abs(series[-1] - series[-2]):.4g} > 4σ",
+                           "severity": sev["R-4s"], "index": last_idx})
+    return alerts
+
+
+@app.get("/api/spc/params")
+def spc_params(eqpt_id: Optional[str] = None,
+               step: Optional[str] = None,
+               x_tenant_id: str = Header(default="demo")):
+    """
+    列出当前租户下可用的 SPC 关键参数 (按 cpk_config 维度).
+    - eqpt_id 缺省: 全部参数; 指定后: 该设备最近 7 天出现过数据的参数
+    - step 缺省: 全部工序
+    返回: [{param, product, step, usl, lsl, target, sample_size, window_min}, ...]
+    """
+    sql = """SELECT DISTINCT param_name, product, step, usl, lsl, target,
+                    sample_size, window_min
+             FROM cpk_config WHERE tenant_id=:t"""
+    params = {"t": TenantContext.get()}
+    if step:
+        sql += " AND step=:s"
+        params["s"] = step
+    sql += " ORDER BY step, param_name"
+    with session_scope() as s:
+        rows = s.execute(sql, params).all()
+    out = [{"param": r[0], "product": r[1], "step": r[2],
+            "usl": float(r[3]), "lsl": float(r[4]),
+            "target": float(r[5]) if r[5] is not None else None,
+            "sample_size": r[6], "window_min": r[7]} for r in rows]
+    if eqpt_id:
+        # 过滤: 该设备近 7 天出现过数据的 param
+        with session_scope() as s:
+            ep = s.execute(
+                """SELECT DISTINCT param_name FROM eqpt_params
+                   WHERE tenant_id=:t AND eqpt_id=:e
+                     AND ts >= now() - interval '7 days'""",
+                {"t": TenantContext.get(), "e": eqpt_id},
+            ).all()
+        seen = {r[0] for r in ep}
+        out = [x for x in out if x["param"] in seen]
+    return out
+
+
+@app.get("/api/spc/cpk")
+def spc_cpk(eqpt_id: str, param: str, from_ts: Optional[str] = None,
+            to_ts: Optional[str] = None, x_tenant_id: str = Header(default="demo")):
+    """滚动 Cpk 时序."""
+    to = to_ts or datetime.utcnow().isoformat()
+    frm = from_ts or (datetime.utcnow() - __import__("datetime").timedelta(days=90)).isoformat()
+    with session_scope() as s:
+        rows = s.execute(
+            """SELECT window_start, window_end, mean, std, cp, cpk, cpkm, sample_n
+               FROM cpk_results
+               WHERE tenant_id=:t AND eqpt_id=:e AND param_name=:p
+                 AND window_end >= :f AND window_end <= :to
+               ORDER BY window_end ASC""",
+            {"t": TenantContext.get(), "e": eqpt_id, "p": param, "f": frm, "to": to},
+        ).all()
+    return [{
+        "ts": r[0].isoformat(), "window_start": r[0].isoformat(), "window_end": r[1].isoformat(),
+        "mean": float(r[2]) if r[2] is not None else None,
+        "std": float(r[3]) if r[3] is not None else None,
+        "cp": float(r[4]) if r[4] is not None else None,
+        "cpk": float(r[5]) if r[5] is not None else None,
+        "cpkm": float(r[6]) if r[6] is not None else None,
+        "n": r[7],
+    } for r in rows]
+
+
+@app.get("/api/spc/chart")
+def spc_chart(eqpt_id: str, param: str, type: str = "xbar_r",
+              from_ts: Optional[str] = None, to_ts: Optional[str] = None,
+              x_tenant_id: str = Header(default="demo")):
+    """控制图数据 (Xbar-R / I-MR / p-chart). 含 ±3σ/UCL/CL/LCL/USL/LSL."""
+    to = to_ts or datetime.utcnow().isoformat()
+    frm = from_ts or (datetime.utcnow() - __import__("datetime").timedelta(days=90)).isoformat()
+    with session_scope() as s:
+        rows = s.execute(
+            """SELECT ts, value FROM eqpt_params
+               WHERE tenant_id=:t AND eqpt_id=:e AND param_name=:p
+                 AND ts >= :f AND ts <= :to ORDER BY ts ASC""",
+            {"t": TenantContext.get(), "e": eqpt_id, "p": param, "f": frm, "to": to},
+        ).all()
+        cfg = s.execute(
+            """SELECT usl, lsl, target FROM cpk_config
+               WHERE tenant_id=:t AND param_name=:p LIMIT 1""",
+            {"t": TenantContext.get(), "p": param},
+        ).first()
+    series = [{"ts": r[0].isoformat(), "value": float(r[1])} for r in rows]
+    vals = [r[1] for r in rows]
+    limits = {}
+    if vals:
+        m = sum(vals) / len(vals)
+        v = sum((x - m) ** 2 for x in vals) / max(len(vals) - 1, 1)
+        std = _math.sqrt(v) if v > 0 else 0
+        limits = {
+            "ucl": m + 3 * std, "cl": m, "lcl": m - 3 * std,
+            "usl": cfg[0] if cfg else None, "lsl": cfg[1] if cfg else None,
+            "target": cfg[2] if cfg else None,
+        }
+    return {"type": type, "series": series, "limits": limits,
+            "n_samples": len(series), "from_ts": frm, "to_ts": to}
+
+
+@app.get("/api/spc/alerts")
+def spc_alerts(eqpt_id: Optional[str] = None, limit: int = 100,
+               x_tenant_id: str = Header(default="demo")):
+    """告警清单 (含工单号)."""
+    sql = """SELECT id, eqpt_id, param_name, rule_code, severity, message, ts, work_order_id
+             FROM spc_alerts WHERE tenant_id=:t"""
+    params = {"t": TenantContext.get(), "lim": limit}
+    if eqpt_id:
+        sql += " AND eqpt_id=:e"
+        params["e"] = eqpt_id
+    sql += " ORDER BY ts DESC LIMIT :lim"
+    with session_scope() as s:
+        rows = s.execute(sql, params).all()
+    return [{"id": r[0], "eqpt_id": r[1], "param": r[2], "rule": r[3],
+             "severity": r[4], "message": r[5],
+             "ts": r[6].isoformat() if r[6] else None,
+             "work_order_id": r[7]} for r in rows]
+
+
+@app.get("/api/spc/health")
+def spc_health(eqpt_id: str, x_tenant_id: str = Header(default="demo")):
+    """设备健康度: 取每个关键参数最近一次预测的 risk_score / rul_days."""
+    with session_scope() as s:
+        rows = s.execute(
+            """SELECT param_name, risk_score, rul_days, ts
+               FROM forecast_results
+               WHERE tenant_id=:t AND eqpt_id=:e
+                 AND ts >= now() - interval '7 days'
+               ORDER BY ts DESC""",
+            {"t": TenantContext.get(), "e": eqpt_id},
+        ).all()
+    # 每个 param 取最新一条
+    seen = {}
+    for r in rows:
+        if r[0] not in seen:
+            seen[r[0]] = {"param": r[0], "risk_score": r[1], "rul_days": r[2],
+                          "ts": r[3].isoformat() if r[3] else None}
+    items = list(seen.values())
+    overall = max((it["risk_score"] for it in items), default=0)
+    return {"eqpt_id": eqpt_id, "overall_risk": overall, "params": items}
+
+
+@app.get("/api/spc/lots")
+def spc_lots(limit: int = 50, x_tenant_id: str = Header(default="demo")):
+    """
+    列出有良率事件的 Lot (供归因查询选用).
+    来源: lot_yield_events + attribution_results
+    """
+    with session_scope() as s:
+        rows = s.execute(
+            """SELECT lot_id, MAX(ts) AS last_ts, AVG(yield_pct) AS avg_yield
+               FROM lot_yield_events WHERE tenant_id=:t
+               GROUP BY lot_id ORDER BY last_ts DESC LIMIT :n""",
+            {"t": TenantContext.get(), "n": limit},
+        ).all()
+    return [{"lot_id": r[0], "last_ts": r[1].isoformat() if r[1] else None,
+             "avg_yield": round(float(r[2]), 2) if r[2] is not None else None}
+            for r in rows]
+
+
+@app.get("/api/spc/attribution")
+def spc_attribution(lot_id: str, x_tenant_id: str = Header(default="demo")):
+    """Lot 嫌疑设备清单 (按 correlation_score 降序)."""
+    with session_scope() as s:
+        rows = s.execute(
+            """SELECT eqpt_id, param_name, correlation_score, evidence_json,
+                      cpk_window_start, cpk_window_end, lot_window_start, lot_window_end
+               FROM attribution_results
+               WHERE tenant_id=:t AND lot_id=:l
+               ORDER BY correlation_score DESC""",
+            {"t": TenantContext.get(), "l": lot_id},
+        ).all()
+    return [{
+        "eqpt_id": r[0], "param": r[1], "score": float(r[2]),
+        "evidence": r[3],
+        "cpk_window": [r[4].isoformat(), r[5].isoformat()] if r[4] and r[5] else None,
+        "lot_window": [r[6].isoformat(), r[7].isoformat()] if r[6] and r[7] else None,
+    } for r in rows]
+
+
+@app.post("/api/spc/replay")
+def spc_replay(req: _ReplayReq, x_tenant_id: str = Header(default="demo")):
+    """历史回放: 用当时 cpk_config 跑 Westgard, 返回应触发的告警 (不真写库)."""
+    with session_scope() as s:
+        rows = s.execute(
+            """SELECT value FROM eqpt_params
+               WHERE tenant_id=:t AND eqpt_id=:e AND param_name=:p
+                 AND ts >= :f AND ts <= :to ORDER BY ts ASC""",
+            {"t": TenantContext.get(), "e": req.eqpt_id, "p": req.param,
+             "f": req.from_ts, "to": req.to_ts},
+        ).all()
+        cfg = s.execute(
+            """SELECT enabled_rules FROM cpk_config
+               WHERE tenant_id=:t AND param_name=:p LIMIT 1""",
+            {"t": TenantContext.get(), "p": req.param},
+        ).first()
+    vals = [r[0] for r in rows]
+    enabled = cfg[0] if cfg and cfg[0] else ["1-3s", "2-2s", "R-4s", "4-1s", "10-x"]
+    alerts = _spc_westgard_check(vals, enabled)
+    return {"samples": len(vals), "enabled_rules": list(enabled),
+            "would_alert": alerts, "from_ts": req.from_ts, "to_ts": req.to_ts,
+            "eqpt_id": req.eqpt_id, "param": req.param}
+
+
 # ---------- 启动 ----------
 @app.on_event("startup")
 def _startup():

@@ -75,6 +75,35 @@
   .scan-list { font-size: 11px; color: #94a3b8; margin-top: 6px; }
   .scan-list .pri { color: #34d399; font-weight: 600; }
   .scan-list .sup { color: #f87171; }
+  /* 2026-07-21: SPC Dashboard 样式 */
+  .tabs { display: flex; gap: 4px; border-bottom: 1px solid #334155; margin-bottom: 16px;
+          flex-wrap: wrap; }
+  .tab { padding: 8px 16px; cursor: pointer; font-size: 13px; color: #94a3b8;
+         border-bottom: 2px solid transparent; }
+  .tab:hover { color: #cbd5e1; background: #0f172a; }
+  .tab.active { color: #38bdf8; border-bottom-color: #38bdf8; }
+  .spc-toolbar { display: flex; gap: 12px; align-items: center; flex-wrap: wrap;
+                 margin-bottom: 12px; font-size: 13px; }
+  .spc-toolbar label { color: #94a3b8; }
+  .spc-stat { background: #0f172a; border: 1px solid #334155; border-radius: 6px;
+              padding: 10px 14px; }
+  .spc-stat .v { font-size: 22px; font-weight: 600; color: #38bdf8; }
+  .spc-stat .l { font-size: 11px; color: #94a3b8; margin-top: 4px; }
+  .spc-stat.warn .v { color: #f59e0b; }
+  .spc-stat.bad .v { color: #ef4444; }
+  .spc-stat.good .v { color: #34d399; }
+  .chart-svg { background: #0f172a; border-radius: 6px; display: block;
+               max-width: 100%; }
+  .pill.p2 { background: #f59e0b; color: #000; }
+  .pill.p3 { background: #3b82f6; color: #fff; }
+  .pill.p1 { background: #ef4444; color: #fff; }
+  .pill.open { background: #f59e0b; color: #000; }
+  .pill.closed { background: #34d399; color: #000; }
+  .legend { display: flex; gap: 16px; font-size: 11px; color: #94a3b8; margin-top: 8px;
+            flex-wrap: wrap; }
+  .legend span { display: inline-flex; align-items: center; gap: 4px; }
+  .legend i { display: inline-block; width: 14px; height: 3px; }
+  .empty-line { color: #64748b; font-style: italic; font-size: 12px; padding: 12px; }
 </style>
 </head>
 <body>
@@ -82,6 +111,7 @@
   <header>
     <h1>晶圆缺陷图谱与良率归因平台</h1>
     <span class="badge">第一期 · 接入/识别/追溯</span>
+    <span class="badge" style="background:#10b981; color:#022c22;">第二期 · SPC 智能分析</span>
     <span style="margin-left:auto; font-size:12px; color:#94a3b8;">租户: {{ tenant }}</span>
   </header>
   <main>
@@ -90,6 +120,7 @@
       <div class="item" :class="{active: view==='dashboard'}" @click="view='dashboard'">📊 概览</div>
       <div class="item" :class="{active: view==='equipment'}" @click="view='equipment'; loadEquipment()">🛠️ 设备状态总览</div>
       <div class="item" :class="{active: view==='lots'}" @click="view='lots'; loadLots()">📦 Lot 列表</div>
+      <div class="item" :class="{active: view==='spc'}" @click="view='spc'; onSpcEnter()">📈 SPC 智能分析</div>
 
       <div class="section" v-if="wafers.length">晶圆</div>
       <div class="item" v-for="w in wafers" :key="w.id"
@@ -374,6 +405,301 @@
         </details>
       </div>
 
+      <!-- ============================================== -->
+      <!-- 2026-07-21: SPC 智能分析 Dashboard (第二期)      -->
+      <!-- ============================================== -->
+      <div v-if="view==='spc'">
+        <div class="card">
+          <h2>SPC 智能分析控制台
+            <button class="ghost" style="float:right; font-size:12px;" @click="loadSpcAll()">🔄 手动刷新</button>
+          </h2>
+          <div class="spc-toolbar">
+            <label>工序:</label>
+            <select v-model="spcFilterStep" @change="onSpcStepChange()">
+              <option value="">全部</option>
+              <option>ETCH</option>
+              <option>CMP</option>
+              <option>LITHO</option>
+              <option>IMPL</option>
+            </select>
+            <label>产品:</label>
+            <select v-model="spcFilterProduct" @change="onSpcProductChange()">
+              <option value="">全部</option>
+              <option v-for="p in spcProducts" :key="p">{{ p }}</option>
+            </select>
+            <label>设备:</label>
+            <select v-model="spcEqpt" @change="onSpcEqptChange()">
+              <option value="">请选择</option>
+              <option v-for="e in spcEquipmentList" :key="e.eam_id" :value="e.eam_id">
+                {{ e.eam_id }} ({{ e.stage }})
+              </option>
+            </select>
+            <label>关键参数:</label>
+            <select v-model="spcParam" @change="loadSpcAll()">
+              <option value="">请选择</option>
+              <option v-for="p in spcParamOptions" :key="p.param" :value="p.param">
+                {{ p.param }} ({{ p.step }} · USL={{ p.usl }}/LSL={{ p.lsl }})
+              </option>
+            </select>
+            <label>时间窗:</label>
+            <select v-model="spcDays" @change="loadSpcAll()">
+              <option :value="7">最近 7 天</option>
+              <option :value="30">最近 30 天</option>
+              <option :value="90">最近 90 天</option>
+            </select>
+          </div>
+
+          <div class="tabs">
+            <div class="tab" :class="{active: spcTab==='cpk'}" @click="spcTab='cpk'; loadSpcCpk()">📈 Cpk 趋势</div>
+            <div class="tab" :class="{active: spcTab==='chart'}" @click="spcTab='chart'; loadSpcChart()">📊 控制图</div>
+            <div class="tab" :class="{active: spcTab==='alerts'}" @click="spcTab='alerts'; loadSpcAlerts()">🚨 告警</div>
+            <div class="tab" :class="{active: spcTab==='health'}" @click="spcTab='health'; loadSpcHealth()">💚 设备健康度</div>
+            <div class="tab" :class="{active: spcTab==='attribution'}" @click="spcTab='attribution'; loadSpcLots()">🎯 归因</div>
+            <div class="tab" :class="{active: spcTab==='replay'}" @click="spcTab='replay'">⏪ 历史回放</div>
+          </div>
+
+          <!-- 1. Cpk 趋势 -->
+          <div v-if="spcTab==='cpk'">
+            <div v-if="!spcEqpt || !spcParam" class="empty-line">
+              请先选择设备和关键参数
+            </div>
+            <div v-else>
+              <div class="grid3" style="margin-bottom:12px;">
+                <div class="spc-stat" :class="cpkLastClass()">
+                  <div class="v">{{ cpkLast.cpk !== null ? cpkLast.cpk.toFixed(2) : '-' }}</div>
+                  <div class="l">当前 Cpk</div>
+                </div>
+                <div class="spc-stat">
+                  <div class="v">{{ cpkLast.cp !== null ? cpkLast.cp.toFixed(2) : '-' }}</div>
+                  <div class="l">当前 Cp</div>
+                </div>
+                <div class="spc-stat">
+                  <div class="v">{{ cpkLast.cpkm !== null ? cpkLast.cpkm.toFixed(2) : '-' }}</div>
+                  <div class="l">当前 Cpkm</div>
+                </div>
+              </div>
+              <div v-html="spcCpkSvg"></div>
+              <div class="legend">
+                <span><i style="background:#38bdf8"></i> Cpk</span>
+                <span><i style="background:#94a3b8"></i> Cpkm</span>
+                <span><i style="background:#ef4444; height:1px; border-top:2px dashed #ef4444;"></i> Cpk=1.33 (良率告警线)</span>
+              </div>
+              <p v-if="!spcCpkSeries.length" class="empty-line">
+                暂无 Cpk 数据 — cpk_worker 需运行约 1 分钟后产出首批结果
+              </p>
+            </div>
+          </div>
+
+          <!-- 2. 控制图 (Xbar-R / I-MR 模拟: 显示时序 + ±3σ/UCL/LCL/USL/LSL) -->
+          <div v-if="spcTab==='chart'">
+            <div v-if="!spcEqpt || !spcParam" class="empty-line">
+              请先选择设备和关键参数
+            </div>
+            <div v-else>
+              <div class="spc-toolbar">
+                <label>图型:</label>
+                <select v-model="spcChartType" @change="loadSpcChart()">
+                  <option value="xbar_r">Xbar-R (默认)</option>
+                  <option value="i_mr">I-MR (单值-移动极差)</option>
+                  <option value="p_chart">p-chart (比例)</option>
+                  <option value="c_chart">c-chart (缺陷计数)</option>
+                </select>
+                <span style="font-size:11px; color:#94a3b8;">
+                  * 后端 SPC 引擎已实现 Westgard 多规则; 命中即高亮标红
+                </span>
+              </div>
+              <div v-html="spcChartSvg"></div>
+              <div class="legend">
+                <span><i style="background:#38bdf8"></i> 工艺参数实测值</span>
+                <span><i style="background:#ef4444"></i> 越限点 (3σ 之外)</span>
+                <span><i style="background:#fbbf24; height:1px; border-top:2px dashed #fbbf24;"></i> USL / LSL (规格限)</span>
+                <span><i style="background:#94a3b8; height:1px; border-top:2px dashed #94a3b8;"></i> UCL / LCL (控制限 ±3σ)</span>
+                <span><i style="background:#34d399; height:1px; border-top:2px solid #34d399;"></i> CL (中心线 / 均值)</span>
+              </div>
+              <p v-if="!spcChartSeries.length" class="empty-line">
+                暂无控制图数据 — sim_cdc_equip 注入后 5-10 分钟可观察首批
+              </p>
+            </div>
+          </div>
+
+          <!-- 3. 告警清单 -->
+          <div v-if="spcTab==='alerts'">
+            <div v-if="spcAlerts.length">
+              <table>
+                <thead>
+                  <tr><th>时间</th><th>设备</th><th>参数</th><th>规则</th>
+                      <th>严重度</th><th>说明</th><th>工单</th></tr>
+                </thead>
+                <tbody>
+                  <tr v-for="a in spcAlerts" :key="a.id">
+                    <td style="font-size:11px; color:#94a3b8;">{{ formatTs(a.ts) }}</td>
+                    <td><code>{{ a.eqpt_id }}</code></td>
+                    <td>{{ a.param }}</td>
+                    <td><b style="color:#fbbf24;">{{ a.rule }}</b></td>
+                    <td><span class="pill" :class="(a.severity||'p3').toLowerCase()">{{ a.severity }}</span></td>
+                    <td style="font-size:12px;">{{ a.message }}</td>
+                    <td>
+                      <span v-if="a.work_order_id" class="pill open">WO#{{ a.work_order_id }}</span>
+                      <span v-else style="color:#64748b;">-</span>
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+            <p v-else class="empty-line">
+              暂无告警 — 设备稳定运行,或 spc_engine 尚未跑出第一轮扫描
+            </p>
+            <p v-if="spcEqpt" style="font-size:11px; color:#94a3b8; margin-top:8px;">
+              当前筛选: 设备 <b>{{ spcEqpt }}</b> (清空设备选择可看全部)
+            </p>
+          </div>
+
+          <!-- 4. 设备健康度 -->
+          <div v-if="spcTab==='health'">
+            <div v-if="!spcEqpt" class="empty-line">请先选择设备</div>
+            <div v-else>
+              <div class="grid3" style="margin-bottom:12px;">
+                <div class="spc-stat" :class="spcHealth.overall_risk >= 70 ? 'bad' : (spcHealth.overall_risk >= 30 ? 'warn' : 'good')">
+                  <div class="v">{{ spcHealth.overall_risk || 0 }}</div>
+                  <div class="l">综合风险评分 (0-100)</div>
+                </div>
+                <div class="spc-stat">
+                  <div class="v">{{ spcHealth.params.length }}</div>
+                  <div class="l">已建模参数</div>
+                </div>
+                <div class="spc-stat">
+                  <div class="v">{{ minRul() }}</div>
+                  <div class="l">最短 RUL (天)</div>
+                </div>
+              </div>
+              <table v-if="spcHealth.params.length">
+                <thead><tr><th>关键参数</th><th>风险评分</th><th>RUL (天)</th><th>最近预测时间</th></tr></thead>
+                <tbody>
+                  <tr v-for="p in spcHealth.params" :key="p.param">
+                    <td><b>{{ p.param }}</b></td>
+                    <td>
+                      <span class="pill" :class="p.risk_score >= 70 ? 'p1' : (p.risk_score >= 30 ? 'p2' : 'p3')">
+                        {{ p.risk_score }}
+                      </span>
+                    </td>
+                    <td>{{ p.rul_days === null ? '-' : p.rul_days + ' 天' }}</td>
+                    <td style="font-size:11px; color:#94a3b8;">{{ formatTs(p.ts) }}</td>
+                  </tr>
+                </tbody>
+              </table>
+              <p v-else class="empty-line">
+                暂无预测结果 — forecast_engine 首次训练需 ≥ 24 小时数据
+              </p>
+            </div>
+          </div>
+
+          <!-- 5. 归因 (Lot 嫌疑设备) -->
+          <div v-if="spcTab==='attribution'">
+            <div class="spc-toolbar">
+              <label>Lot:</label>
+              <select v-model="spcAttLot" @change="loadSpcAttribution()">
+                <option value="">请选择</option>
+                <option v-for="l in spcLots" :key="l.lot_id" :value="l.lot_id">
+                  {{ l.lot_id }} (良率 {{ l.avg_yield }}% · {{ formatTs(l.last_ts) }})
+                </option>
+              </select>
+            </div>
+            <div v-if="!spcAttLot" class="empty-line">
+              请选择一个 Lot 拉取嫌疑设备清单
+            </div>
+            <div v-else>
+              <div v-if="spcAttribution.length">
+                <table>
+                  <thead>
+                    <tr><th>嫌疑设备</th><th>关键参数</th><th>相关性评分</th>
+                        <th>Cpk 下降窗</th><th>Lot 下滑窗</th><th>证据</th></tr>
+                  </thead>
+                  <tbody>
+                    <tr v-for="(a, i) in spcAttribution" :key="i">
+                      <td><code>{{ a.eqpt_id }}</code></td>
+                      <td>{{ a.param }}</td>
+                      <td>
+                        <span class="pill" :class="a.score >= 0.6 ? 'p1' : (a.score >= 0.3 ? 'p2' : 'p3')">
+                          {{ a.score.toFixed(2) }}
+                        </span>
+                      </td>
+                      <td style="font-size:11px;">{{ fmtWindow(a.cpk_window) }}</td>
+                      <td style="font-size:11px;">{{ fmtWindow(a.lot_window) }}</td>
+                      <td style="font-size:11px; color:#94a3b8;">
+                        <span v-if="a.evidence">
+                          Cpk={{ (a.evidence.cpk || 0).toFixed(2) }},
+                          Lot均良率={{ (a.evidence.mean_yield || 0).toFixed(1) }}%
+                        </span>
+                      </td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+              <p v-else class="empty-line">
+                该 Lot 当前无嫌疑设备 — 良率正常,或归因 worker 尚未配对到窗口
+              </p>
+            </div>
+          </div>
+
+          <!-- 6. 历史回放 -->
+          <div v-if="spcTab==='replay'">
+            <div class="spc-toolbar">
+              <label>设备:</label>
+              <input v-model="spcReplayEqpt" placeholder="EAM ID" style="width:160px;" />
+              <label>参数:</label>
+              <select v-model="spcReplayParam">
+                <option value="">请选择</option>
+                <option v-for="p in spcParamOptions" :key="p.param" :value="p.param">{{ p.param }}</option>
+              </select>
+              <label>起始:</label>
+              <input v-model="spcReplayFrom" placeholder="2026-07-15T00:00:00Z" style="width:200px;" />
+              <label>结束:</label>
+              <input v-model="spcReplayTo" placeholder="2026-07-21T00:00:00Z" style="width:200px;" />
+              <button @click="loadSpcReplay()">⏪ 跑回放</button>
+            </div>
+            <div v-if="spcReplayResult">
+              <div class="grid3" style="margin-bottom:12px;">
+                <div class="spc-stat">
+                  <div class="v">{{ spcReplayResult.samples }}</div>
+                  <div class="l">回放样本数</div>
+                </div>
+                <div class="spc-stat" :class="spcReplayResult.would_alert.length ? 'bad' : 'good'">
+                  <div class="v">{{ spcReplayResult.would_alert.length }}</div>
+                  <div class="l">当时本应告警</div>
+                </div>
+                <div class="spc-stat">
+                  <div class="v">{{ spcReplayResult.enabled_rules.length }}</div>
+                  <div class="l">启用规则</div>
+                </div>
+              </div>
+              <div v-if="spcReplayResult.would_alert.length">
+                <h3 style="font-size:13px; color:#fca5a5; margin:8px 0;">
+                  当时本应触发 {{ spcReplayResult.would_alert.length }} 条告警
+                </h3>
+                <table>
+                  <thead><tr><th>规则</th><th>严重度</th><th>说明</th><th>索引</th></tr></thead>
+                  <tbody>
+                    <tr v-for="(a, i) in spcReplayResult.would_alert" :key="i">
+                      <td><b style="color:#fbbf24;">{{ a.rule_code }}</b></td>
+                      <td><span class="pill" :class="(a.severity||'p3').toLowerCase()">{{ a.severity }}</span></td>
+                      <td style="font-size:12px;">{{ a.message }}</td>
+                      <td style="font-size:11px; color:#94a3b8;">#{{ a.index }}</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+              <p v-else class="empty-line">
+                该时段内未触发任何 Westgard 规则 — 工艺参数稳定
+              </p>
+            </div>
+            <p v-else class="empty-line">
+              填写设备/参数/时间窗,点击「跑回放」,系统会按当时 cpk_config 跑 Westgard 多规则判定
+            </p>
+          </div>
+
+        </div>
+      </div>
+
     </section>
   </main>
 </div>
@@ -523,6 +849,325 @@ createApp({
     watch(view, (v) => { if (v === "equipment") startEquipPolling(); });
     startEquipPolling();
 
+    // ============================================================
+    // 2026-07-21: SPC 智能分析 Dashboard 状态 + 方法
+    // ============================================================
+    const spcTab = ref("cpk");
+    const spcEqpt = ref("");
+    const spcParam = ref("");
+    const spcDays = ref(7);
+    const spcFilterStep = ref("");
+    const spcFilterProduct = ref("");
+    const spcChartType = ref("xbar_r");
+
+    // 派生: 设备清单 (按 stage 过滤)
+    const spcEquipmentList = Vue.computed(() => {
+      if (!spcFilterStep.value) return equipment.value;
+      return equipment.value.filter(e => e.stage === spcFilterStep.value);
+    });
+    const spcParamOptions = ref([]);
+    const spcProducts = ref([]);
+
+    // Cpk 趋势
+    const spcCpkSeries = ref([]);
+    const spcCpkSvg = ref("");
+    const cpkLast = Vue.computed(() => {
+      const arr = spcCpkSeries.value;
+      if (!arr.length) return { cpk: null, cp: null, cpkm: null };
+      const last = arr[arr.length - 1];
+      return { cpk: last.cpk, cp: last.cp, cpkm: last.cpkm };
+    });
+    function cpkLastClass() {
+      const v = cpkLast.value.cpk;
+      if (v === null || v === undefined) return "";
+      if (v < 1.0) return "bad";
+      if (v < 1.33) return "warn";
+      return "good";
+    }
+
+    // 控制图
+    const spcChartSeries = ref([]);
+    const spcChartSvg = ref("");
+    const spcChartLimits = ref({});
+
+    // 告警
+    const spcAlerts = ref([]);
+
+    // 设备健康度
+    const spcHealth = ref({ overall_risk: 0, params: [] });
+    function minRul() {
+      const vals = spcHealth.value.params
+        .map(p => p.rul_days).filter(x => x !== null && x !== undefined);
+      if (!vals.length) return "-";
+      return Math.min(...vals) + " 天";
+    }
+
+    // 归因
+    const spcLots = ref([]);
+    const spcAttLot = ref("");
+    const spcAttribution = ref([]);
+
+    // 回放
+    const spcReplayEqpt = ref("");
+    const spcReplayParam = ref("");
+    const spcReplayFrom = ref("");
+    const spcReplayTo = ref("");
+    const spcReplayResult = ref(null);
+
+    // ----- 工具 -----
+    function formatTs(s) {
+      if (!s) return "-";
+      try { return new Date(s).toLocaleString("zh-CN", { hour12: false }); }
+      catch { return s; }
+    }
+    function fmtWindow(w) {
+      if (!w || !w.length) return "-";
+      return formatTs(w[0]) + " → " + formatTs(w[1]);
+    }
+
+    // ----- 加载流程 -----
+    async function loadSpcParams() {
+      // 拉当前筛选下的全部 cpk_config
+      const qs = new URLSearchParams();
+      if (spcEqpt.value) qs.set("eqpt_id", spcEqpt.value);
+      if (spcFilterStep.value) qs.set("step", spcFilterStep.value);
+      const rows = await get("/api/spc/params?" + qs.toString());
+      spcParamOptions.value = rows || [];
+      // 收集产品列表
+      const prods = new Set(rows.map(r => r.product).filter(Boolean));
+      spcProducts.value = Array.from(prods);
+      // 选第一个 param (如果当前 spcParam 不在新列表里)
+      if (spcParam.value && !rows.find(r => r.param === spcParam.value)) {
+        spcParam.value = "";
+      }
+      if (!spcParam.value && rows.length) {
+        spcParam.value = rows[0].param;
+      }
+    }
+
+    async function onSpcEnter() {
+      // 进入 SPC 视图时: 拉设备/参数清单 + 拉默认 tab 数据
+      if (!equipment.value.length) {
+        try { await loadEquipment(); } catch (e) { /* not critical */ }
+      }
+      try { await loadSpcParams(); } catch (e) { console.warn("loadSpcParams:", e); }
+      await loadSpcAll();
+    }
+    function onSpcStepChange() {
+      // 切换工序 → 重新拉参数 → 设备清单(前端过滤)
+      loadSpcParams().then(loadSpcAll);
+    }
+    function onSpcProductChange() { loadSpcAll(); }
+    function onSpcEqptChange() {
+      // 切换设备 → 重新拉该设备下出现过的参数
+      loadSpcParams().then(loadSpcAll);
+    }
+
+    async function loadSpcAll() {
+      // 根据当前 tab 触发对应加载
+      if (spcTab.value === "cpk") await loadSpcCpk();
+      else if (spcTab.value === "chart") await loadSpcChart();
+      else if (spcTab.value === "alerts") await loadSpcAlerts();
+      else if (spcTab.value === "health") await loadSpcHealth();
+      else if (spcTab.value === "attribution") await loadSpcLots();
+    }
+
+    function _tsDaysAgo(d) {
+      const dt = new Date(Date.now() - d * 86400 * 1000);
+      return dt.toISOString();
+    }
+    function _nowIso() { return new Date().toISOString(); }
+
+    async function loadSpcCpk() {
+      if (!spcEqpt.value || !spcParam.value) { spcCpkSeries.value = []; spcCpkSvg.value = ""; return; }
+      const frm = _tsDaysAgo(spcDays.value), to = _nowIso();
+      const rows = await get(`/api/spc/cpk?eqpt_id=${encodeURIComponent(spcEqpt.value)}&param=${encodeURIComponent(spcParam.value)}&from_ts=${frm}&to_ts=${to}`);
+      spcCpkSeries.value = rows || [];
+      spcCpkSvg.value = _renderCpkSvg(spcCpkSeries.value);
+    }
+    async function loadSpcChart() {
+      if (!spcEqpt.value || !spcParam.value) { spcChartSeries.value = []; spcChartSvg.value = ""; return; }
+      const frm = _tsDaysAgo(spcDays.value), to = _nowIso();
+      const res = await get(`/api/spc/chart?eqpt_id=${encodeURIComponent(spcEqpt.value)}&param=${encodeURIComponent(spcParam.value)}&type=${spcChartType.value}&from_ts=${frm}&to_ts=${to}`);
+      spcChartSeries.value = res.series || [];
+      spcChartLimits.value = res.limits || {};
+      spcChartSvg.value = _renderControlChartSvg(spcChartSeries.value, spcChartLimits.value);
+    }
+    async function loadSpcAlerts() {
+      const qs = spcEqpt.value ? `?eqpt_id=${encodeURIComponent(spcEqpt.value)}&limit=200` : "?limit=200";
+      spcAlerts.value = await get("/api/spc/alerts" + qs);
+    }
+    async function loadSpcHealth() {
+      if (!spcEqpt.value) { spcHealth.value = { overall_risk: 0, params: [] }; return; }
+      spcHealth.value = await get(`/api/spc/health?eqpt_id=${encodeURIComponent(spcEqpt.value)}`);
+    }
+    async function loadSpcLots() {
+      spcLots.value = await get("/api/spc/lots?limit=50");
+      // 如果选中的 lot 不在列表里, 清空
+      if (spcAttLot.value && !spcLots.value.find(l => l.lot_id === spcAttLot.value)) {
+        spcAttLot.value = "";
+      }
+      if (spcAttLot.value) await loadSpcAttribution();
+    }
+    async function loadSpcAttribution() {
+      if (!spcAttLot.value) { spcAttribution.value = []; return; }
+      spcAttribution.value = await get(`/api/spc/attribution?lot_id=${encodeURIComponent(spcAttLot.value)}`);
+    }
+    async function loadSpcReplay() {
+      if (!spcReplayEqpt.value || !spcReplayParam.value ||
+          !spcReplayFrom.value || !spcReplayTo.value) {
+        alert("请填写完整: 设备/参数/起始/结束");
+        return;
+      }
+      spcReplayResult.value = await post("/api/spc/replay", {
+        eqpt_id: spcReplayEqpt.value, param: spcReplayParam.value,
+        from_ts: spcReplayFrom.value, to_ts: spcReplayTo.value,
+      });
+    }
+
+    // ----- SVG 渲染: Cpk 趋势 -----
+    function _renderCpkSvg(rows) {
+      if (!rows.length) return "";
+      const W = 880, H = 280, pad = { l: 50, r: 30, t: 20, b: 36 };
+      const innerW = W - pad.l - pad.r, innerH = H - pad.t - pad.b;
+      const ts = rows.map(r => new Date(r.ts).getTime());
+      const tmin = Math.min(...ts), tmax = Math.max(...ts);
+      const tspan = tmax - tmin || 1;
+      // Cpk/Cpkm 值域
+      const vals = rows.flatMap(r => [r.cpk, r.cpkm]).filter(v => v !== null && v !== undefined);
+      const vmin = Math.min(0, ...vals);
+      const vmax = Math.max(2.0, ...vals);
+      const vspan = vmax - vmin || 1;
+      const x = t => pad.l + ((t - tmin) / tspan) * innerW;
+      const y = v => pad.t + innerH - ((v - vmin) / vspan) * innerH;
+
+      // 网格
+      let grid = "";
+      for (let i = 0; i <= 4; i++) {
+        const v = vmin + (vspan * i) / 4;
+        const yy = y(v).toFixed(1);
+        grid += `<line x1="${pad.l}" y1="${yy}" x2="${W - pad.r}" y2="${yy}" stroke="#1e293b" stroke-width="1"/>`;
+        grid += `<text x="${pad.l - 6}" y="${yy}" font-size="10" fill="#64748b" text-anchor="end" dy="0.3em">${v.toFixed(2)}</text>`;
+      }
+      // 时间轴
+      for (let i = 0; i <= 4; i++) {
+        const t = tmin + (tspan * i) / 4;
+        const xx = x(t).toFixed(1);
+        const lab = new Date(t).toLocaleString("zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", hour12: false });
+        grid += `<text x="${xx}" y="${H - pad.b + 14}" font-size="10" fill="#64748b" text-anchor="middle">${lab}</text>`;
+      }
+      // 1.33 告警线
+      const y133 = y(1.33);
+      const alertLine = `<line x1="${pad.l}" y1="${y133.toFixed(1)}" x2="${W - pad.r}" y2="${y133.toFixed(1)}" stroke="#ef4444" stroke-width="1" stroke-dasharray="4 3" opacity="0.6"/>
+        <text x="${W - pad.r - 4}" y="${(y133 - 4).toFixed(1)}" font-size="10" fill="#ef4444" text-anchor="end">Cpk=1.33</text>`;
+
+      // 数据折线
+      const pathCpk = rows.map((r, i) => `${i === 0 ? "M" : "L"}${x(ts[i]).toFixed(1)},${y(r.cpk).toFixed(1)}`).join(" ");
+      const pathCpkm = rows.map((r, i) => `${i === 0 ? "M" : "L"}${x(ts[i]).toFixed(1)},${y(r.cpkm).toFixed(1)}`).join(" ");
+      return `<svg viewBox="0 0 ${W} ${H}" class="chart-svg" style="width:100%;">
+        ${grid}${alertLine}
+        <path d="${pathCpkm}" fill="none" stroke="#94a3b8" stroke-width="1.5" stroke-dasharray="3 2"/>
+        <path d="${pathCpk}" fill="none" stroke="#38bdf8" stroke-width="2"/>
+        ${rows.map((r, i) => {
+          const c = r.cpk < 1.33 ? "#ef4444" : "#38bdf8";
+          return `<circle cx="${x(ts[i]).toFixed(1)}" cy="${y(r.cpk).toFixed(1)}" r="2.5" fill="${c}"/>`;
+        }).join("")}
+      </svg>`;
+    }
+
+    // ----- SVG 渲染: 控制图 -----
+    function _renderControlChartSvg(rows, limits) {
+      if (!rows.length) return "";
+      const W = 880, H = 320, pad = { l: 60, r: 30, t: 20, b: 36 };
+      const innerW = W - pad.l - pad.r, innerH = H - pad.t - pad.b;
+      const ts = rows.map(r => new Date(r.ts).getTime());
+      const tmin = Math.min(...ts), tmax = Math.max(...ts);
+      const tspan = tmax - tmin || 1;
+      const vals = rows.map(r => r.value);
+      const usl = limits.usl, lsl = limits.lsl, ucl = limits.ucl, lcl = limits.lcl, cl = limits.cl;
+      // 域: [min(vals,lsl,lcl)-pad, max(vals,usl,ucl)+pad]
+      const all = [...vals];
+      if (usl !== null && usl !== undefined) all.push(usl);
+      if (lsl !== null && lsl !== undefined) all.push(lsl);
+      if (ucl !== null && ucl !== undefined) all.push(ucl);
+      if (lcl !== null && lcl !== undefined) all.push(lcl);
+      let vmin = Math.min(...all), vmax = Math.max(...all);
+      const vpad = (vmax - vmin) * 0.05 || 1;
+      vmin -= vpad; vmax += vpad;
+      const vspan = vmax - vmin || 1;
+      const x = t => pad.l + ((t - tmin) / tspan) * innerW;
+      const y = v => pad.t + innerH - ((v - vmin) / vspan) * innerH;
+
+      // 网格 + y 轴刻度
+      let grid = "";
+      for (let i = 0; i <= 4; i++) {
+        const v = vmin + (vspan * i) / 4;
+        const yy = y(v).toFixed(1);
+        grid += `<line x1="${pad.l}" y1="${yy}" x2="${W - pad.r}" y2="${yy}" stroke="#1e293b" stroke-width="1"/>`;
+        grid += `<text x="${pad.l - 6}" y="${yy}" font-size="10" fill="#64748b" text-anchor="end" dy="0.3em">${v.toFixed(2)}</text>`;
+      }
+      // 时间轴
+      for (let i = 0; i <= 4; i++) {
+        const t = tmin + (tspan * i) / 4;
+        const xx = x(t).toFixed(1);
+        const lab = new Date(t).toLocaleString("zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", hour12: false });
+        grid += `<text x="${xx}" y="${H - pad.b + 14}" font-size="10" fill="#64748b" text-anchor="middle">${lab}</text>`;
+      }
+      // USL/LSL (规格限 - 黄色虚线)
+      let specs = "";
+      if (usl !== null && usl !== undefined) {
+        const yy = y(usl).toFixed(1);
+        specs += `<line x1="${pad.l}" y1="${yy}" x2="${W - pad.r}" y2="${yy}" stroke="#fbbf24" stroke-width="1.5" stroke-dasharray="6 3"/>
+          <text x="${pad.l + 4}" y="${(parseFloat(yy) - 4).toFixed(1)}" font-size="10" fill="#fbbf24">USL=${usl.toFixed(2)}</text>`;
+      }
+      if (lsl !== null && lsl !== undefined) {
+        const yy = y(lsl).toFixed(1);
+        specs += `<line x1="${pad.l}" y1="${yy}" x2="${W - pad.r}" y2="${yy}" stroke="#fbbf24" stroke-width="1.5" stroke-dasharray="6 3"/>
+          <text x="${pad.l + 4}" y="${(parseFloat(yy) + 12).toFixed(1)}" font-size="10" fill="#fbbf24">LSL=${lsl.toFixed(2)}</text>`;
+      }
+      // UCL/LCL (控制限 ±3σ - 灰色虚线)
+      let controls = "";
+      if (ucl !== null && ucl !== undefined) {
+        const yy = y(ucl).toFixed(1);
+        controls += `<line x1="${pad.l}" y1="${yy}" x2="${W - pad.r}" y2="${yy}" stroke="#94a3b8" stroke-width="1" stroke-dasharray="3 3"/>
+          <text x="${W - pad.r - 4}" y="${(parseFloat(yy) - 4).toFixed(1)}" font-size="10" fill="#94a3b8" text-anchor="end">UCL=${ucl.toFixed(2)}</text>`;
+      }
+      if (lcl !== null && lcl !== undefined) {
+        const yy = y(lcl).toFixed(1);
+        controls += `<line x1="${pad.l}" y1="${yy}" x2="${W - pad.r}" y2="${yy}" stroke="#94a3b8" stroke-width="1" stroke-dasharray="3 3"/>
+          <text x="${W - pad.r - 4}" y="${(parseFloat(yy) + 12).toFixed(1)}" font-size="10" fill="#94a3b8" text-anchor="end">LCL=${lcl.toFixed(2)}</text>`;
+      }
+      // CL (中心线)
+      let clLine = "";
+      if (cl !== null && cl !== undefined) {
+        const yy = y(cl).toFixed(1);
+        clLine = `<line x1="${pad.l}" y1="${yy}" x2="${W - pad.r}" y2="${yy}" stroke="#34d399" stroke-width="1"/>`;
+      }
+      // 数据折线
+      const path = rows.map((r, i) => `${i === 0 ? "M" : "L"}${x(ts[i]).toFixed(1)},${y(r.value).toFixed(1)}`).join(" ");
+      // 越限点: 越 USL/LSL 或越 UCL/LCL
+      const outOf = rows.map((r, i) => {
+        const tooHi = (usl !== null && usl !== undefined && r.value > usl) ||
+                      (ucl !== null && ucl !== undefined && r.value > ucl);
+        const tooLo = (lsl !== null && lsl !== undefined && r.value < lsl) ||
+                      (lcl !== null && lcl !== undefined && r.value < lcl);
+        return tooHi || tooLo;
+      });
+      return `<svg viewBox="0 0 ${W} ${H}" class="chart-svg" style="width:100%;">
+        ${grid}${specs}${controls}${clLine}
+        <path d="${path}" fill="none" stroke="#38bdf8" stroke-width="1.2" opacity="0.7"/>
+        ${rows.map((r, i) => {
+          const c = outOf[i] ? "#ef4444" : "#38bdf8";
+          const rad = outOf[i] ? 3.5 : 1.8;
+          return `<circle cx="${x(ts[i]).toFixed(1)}" cy="${y(r.value).toFixed(1)}" r="${rad}" fill="${c}"/>`;
+        }).join("")}
+      </svg>
+      <p style="font-size:11px; color:#94a3b8; margin-top:6px;">
+        共 ${rows.length} 个样本, 越限点 <b style="color:#ef4444;">${outOf.filter(Boolean).length}</b> 个
+        (越规格限 USL/LSL 或越控制限 UCL/LCL)
+      </p>`;
+    }
+
     return {
       apiBase, tenant, view, stats, lots, wafers, selectedWafer,
       clusters, topMatches, trace, traceMaps, clusterMeta, correctTarget, correctForm, patterns,
@@ -530,6 +1175,18 @@ createApp({
       equipment, equipSummary, equipFreshCount, equipRefreshSec, isFresh,
       loadLots, loadWafers, loadWaferDetail, loadTrace, loadEquipment,
       openCorrect, submitCorrect,
+      // 2026-07-21 SPC
+      spcTab, spcEqpt, spcParam, spcDays, spcFilterStep, spcFilterProduct, spcChartType,
+      spcEquipmentList, spcParamOptions, spcProducts,
+      spcCpkSeries, spcCpkSvg, cpkLast, cpkLastClass,
+      spcChartSeries, spcChartSvg, spcChartLimits,
+      spcAlerts, spcHealth, minRul,
+      spcLots, spcAttLot, spcAttribution,
+      spcReplayEqpt, spcReplayParam, spcReplayFrom, spcReplayTo, spcReplayResult,
+      formatTs, fmtWindow,
+      onSpcEnter, onSpcStepChange, onSpcProductChange, onSpcEqptChange,
+      loadSpcAll, loadSpcCpk, loadSpcChart, loadSpcAlerts, loadSpcHealth,
+      loadSpcLots, loadSpcAttribution, loadSpcReplay,
     };
   }
 }).mount("#app");

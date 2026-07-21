@@ -132,6 +132,78 @@ services:
       - api
     networks: [fabnet]
 
+  # ============================================================
+  # 2026-07-21: SPC 第二期服务 (设备工艺参数 / Lot 良率 / 实时计算 / 预测 / 归因)
+  # ============================================================
+  cdc-equip-ingestor:
+    build: ./services/cdc_equip_ingestor
+    depends_on:
+      postgres: {condition: service_healthy}
+    environment:
+      DATABASE_URL: postgresql+psycopg2://wafer:wafer123@postgres:5432/defect_atlas
+    networks: [fabnet]
+
+  sim-cdc-equip:
+    build: ./services/sim_cdc_equip
+    depends_on:
+      - cdc-equip-ingestor
+    environment:
+      INGESTOR_URL: http://cdc-equip-ingestor:7010/ingest
+    networks: [fabnet]
+
+  cdc-lot-ingestor:
+    build: ./services/cdc_lot_ingestor
+    depends_on:
+      postgres: {condition: service_healthy}
+    environment:
+      DATABASE_URL: postgresql+psycopg2://wafer:wafer123@postgres:5432/defect_atlas
+    networks: [fabnet]
+
+  sim-cdc-lot:
+    build: ./services/sim_cdc_lot
+    depends_on:
+      - cdc-lot-ingestor
+    environment:
+      INGESTOR_URL: http://cdc-lot-ingestor:7011/ingest
+    networks: [fabnet]
+
+  cpk-worker:
+    build: ./services/cpk_worker
+    depends_on:
+      postgres: {condition: service_healthy}
+    environment:
+      DATABASE_URL: postgresql+psycopg2://wafer:wafer123@postgres:5432/defect_atlas
+      CPK_INTERVAL: "30"
+    networks: [fabnet]
+
+  spc-engine:
+    build: ./services/spc_engine
+    depends_on:
+      postgres: {condition: service_healthy}
+    environment:
+      DATABASE_URL: postgresql+psycopg2://wafer:wafer123@postgres:5432/defect_atlas
+      SPC_INTERVAL: "30"
+    networks: [fabnet]
+
+  forecast-engine:
+    build: ./services/forecast_engine
+    depends_on:
+      postgres: {condition: service_healthy}
+    environment:
+      DATABASE_URL: postgresql+psycopg2://wafer:wafer123@postgres:5432/defect_atlas
+      FORECAST_INTERVAL: "3600"
+      HORIZON_DAYS: "7"
+    networks: [fabnet]
+
+  attribution-worker:
+    build: ./services/attribution_worker
+    depends_on:
+      postgres: {condition: service_healthy}
+    environment:
+      DATABASE_URL: postgresql+psycopg2://wafer:wafer123@postgres:5432/defect_atlas
+      ATTR_INTERVAL: "300"
+    networks: [fabnet]
+
 volumes:
   pgdata:
   miniodata:
